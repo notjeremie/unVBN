@@ -30,11 +30,22 @@ struct Image {
     std::vector<uint8_t> bgra;
 };
 
+/// A file's pixel data as stored (rows bottom-up, RGBA8 or DXT5 blocks), QuickLZ undone.
+struct Payload {
+    Header header;
+    /// At least `header.pixelDataSize()` bytes.
+    std::vector<uint8_t> pixels;
+};
+
 /// Parses and validates the 192-byte header. On failure returns false and sets `error`.
 bool parseHeader(const uint8_t* data, size_t size, Header& header, std::string& error);
 
 /// Decodes a whole .vbn file. On failure returns false and sets `error`. Never throws.
 bool decode(const uint8_t* data, size_t size, Image& image, std::string& error);
+
+/// The same in two steps. `readPayload` never throws; the second `decode` throws only std::bad_alloc.
+bool readPayload(const uint8_t* data, size_t size, Payload& payload, std::string& error);
+Image decode(const Payload& payload);
 
 /// QuickLZ 1.5 level-3 block. Fails if the block declares more than `maxOutput` bytes. Throws std::runtime_error.
 std::vector<uint8_t> quicklzDecompress(const uint8_t* in, size_t size, size_t maxOutput);

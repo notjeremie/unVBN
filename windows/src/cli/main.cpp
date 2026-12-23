@@ -17,17 +17,20 @@ using namespace vbnx;
 namespace {
 
 const char* kUsage =
-    "usage: unvbn <folder | frame.vbn>... [-f png|mp4|webm] [--fps 50] [-o OUTPUT] [--background #000000] [--crf 30]\n"
+    "usage: unvbn <folder | frame.vbn>... [-f png|mp4|webm|dxv] [--fps 50] [-o OUTPUT] [--crop WxH+X+Y]\n"
+    "             [--background #000000] [--crf 30]\n"
     "       unvbn info <folder | frame.vbn>...\n"
     "\n"
-    "Converts Vizrt .vbn sequences (NAME_00000.vbn, NAME_00001.vbn, ...) to a PNG sequence, MP4 (H.264)\n"
-    "or WebM (VP9 + alpha). A folder holding several sequences converts each one.\n"
+    "Converts Vizrt .vbn sequences (NAME_00000.vbn, NAME_00001.vbn, ...) to a PNG sequence, MP4 (H.264),\n"
+    "WebM (VP9 + alpha) or Resolume movie (DXV 3, alpha kept). A folder holding several sequences converts each one.\n"
     "\n"
-    "  -f, --format      png (default; a folder of PNGs), mp4, webm\n"
+    "  -f, --format      png (default; a folder of PNGs), mp4, webm, dxv (Resolume .mov)\n"
     "  --fps             frames per second (default 50)\n"
     "  -o, --output      output file (or folder for png). Default: next to the sequence folder,\n"
-    "                    NAME.mp4 / NAME.webm / NAME_png\\ (\"NAME (FOLDER)\" when several sequences\n"
+    "                    NAME.mp4 / .webm / .mov / NAME_png\\ (\"NAME (FOLDER)\" when several sequences\n"
     "                    share a name). Only with a single sequence.\n"
+    "  --crop            export only a region: width x height + left + top, in pixels\n"
+    "                    (--crop 1920x1080+0+0 is the top-left HD part)\n"
     "  --background      MP4 only (no alpha): colour behind transparent pixels (default #000000)\n"
     "  --crf             WebM quality, 0 (best) to 63 (default 30)\n";
 
@@ -138,7 +141,7 @@ int wmain(int argc, wchar_t** argv) {
         if (a == "-f" || a == "--format") {
             const std::string v = value();
             const auto f = parseFormat(v);
-            if (!f) fail("unknown format " + v + " (png, mp4, webm)");
+            if (!f) fail("unknown format " + v + " (png, mp4, webm, dxv)");
             options.format = *f;
         } else if (a == "--fps") {
             const std::string v = value();
@@ -148,6 +151,10 @@ int wmain(int argc, wchar_t** argv) {
             options.fps = fps;
         } else if (a == "-o" || a == "--output") {
             outputPath = value();
+        } else if (a == "--crop") {
+            const std::string v = value();
+            options.crop = parseCrop(v);
+            if (!options.crop) fail("invalid --crop " + v + " (use WIDTHxHEIGHT+X+Y, such as 1920x1080+0+0)");
         } else if (a == "--background") {
             const std::string v = value();
             const auto c = parseHexColor(v);

@@ -3,17 +3,20 @@ import VBNCore
 import VBNExport
 
 let usage = """
-usage: unvbn <folder | frame.vbn>... [-f png|mp4|webm] [--fps 50] [-o OUTPUT] [--background #000000] [--crf 30]
+usage: unvbn <folder | frame.vbn>... [-f png|mp4|webm|dxv] [--fps 50] [-o OUTPUT] [--crop WxH+X+Y]
+             [--background #000000] [--crf 30]
        unvbn info <folder | frame.vbn>...
 
-Converts Vizrt .vbn sequences (NAME_00000.vbn, NAME_00001.vbn, ...) to a PNG sequence, MP4 (H.264)
-or WebM (VP9 + alpha). A folder holding several sequences converts each one.
+Converts Vizrt .vbn sequences (NAME_00000.vbn, NAME_00001.vbn, ...) to a PNG sequence, MP4 (H.264),
+WebM (VP9 + alpha) or Resolume movie (DXV 3, alpha kept). A folder holding several sequences converts each one.
 
-  -f, --format      png (default; a folder of PNGs), mp4, webm
+  -f, --format      png (default; a folder of PNGs), mp4, webm, dxv (Resolume .mov)
   --fps             frames per second (default 50)
   -o, --output      output file (or folder for png). Default: next to the sequence folder,
-                    NAME.mp4 / NAME.webm / NAME_png/ ("NAME (FOLDER)" when several sequences
+                    NAME.mp4 / .webm / .mov / NAME_png/ ("NAME (FOLDER)" when several sequences
                     share a name). Only with a single sequence.
+  --crop            export only a region: width x height + left + top, in pixels
+                    (--crop 1920x1080+0+0 is the top-left HD part)
   --background      MP4 only (no alpha): colour behind transparent pixels (default #000000)
   --crf             WebM quality, 0 (best) to 63 (default 30)
 """
@@ -53,14 +56,6 @@ final class ProgressBar {
     func interrupt() { if tty, lastDrawn >= 0 { eprint("") } }
 }
 
-/// Reads only the 192-byte header of a frame.
-func header(of url: URL) -> VBNHeader? {
-    guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-    defer { try? handle.close() }
-    guard let bytes = try? handle.read(upToCount: VBNHeader.size) else { return nil }
-    return try? VBNHeader(bytes: [UInt8](bytes))
-}
-
 var args = Array(CommandLine.arguments.dropFirst())
 if args.isEmpty || args.contains("-h") || args.contains("--help") { print(usage); exit(args.isEmpty ? 1 : 0) }
 
@@ -80,13 +75,17 @@ while i < args.count {
     switch args[i] {
     case "-f", "--format":
         let v = value()
-        guard let f = ExportFormat(rawValue: v.lowercased()) else { fail("unknown format \(v) (png, mp4, webm)") }
+        guard let f = ExportFormat(rawValue: v.lowercased()) else { fail("unknown format \(v) (png, mp4, webm, dxv)") }
         options.format = f
     case "--fps":
         let v = value()
         guard let fps = Double(v), fps > 0 else { fail("invalid --fps \(v)") }
         options.fps = fps
     case "-o", "--output": outputPath = value()
+    case "--crop":
+        let v = value()
+        guard let crop = CropRect(v) else { fail("invalid --crop \(v) (use WIDTHxHEIGHT+X+Y, such as 1920x1080+0+0)") }
+        options.crop = crop
     case "--background":
         let v = value()
         guard let c = RGBColor(hex: v) else { fail("invalid --background \(v) (use #RRGGBB)") }
@@ -111,7 +110,7 @@ for input in inputs {
 if infoOnly {
     for seq in sequences {
         var line = "\(seq.name): \(seq.frames.count) frame\(seq.frames.count == 1 ? "" : "s") in \(seq.directory.path)"
-        if let h = header(of: seq.frames[0].url) {
+        if let h = seq.header() {
             line += ", \(h.width)×\(h.height) \(h.pixelFormat == .dxt5 ? "DXT5" : "RGBA")\(h.compressed ? " QuickLZ" : "")"
         }
         let missing = seq.missingNumbers

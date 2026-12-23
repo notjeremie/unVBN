@@ -18,7 +18,7 @@ fs::path fromUtf8(const std::string& s);
 
 class Error : public std::runtime_error {
 public:
-    enum class Kind { notFound, noFrames, sizeMismatch, decodeFailed, invalidFPS, encoderFailed, ioFailed, cancelled };
+    enum class Kind { notFound, noFrames, sizeMismatch, cropOutside, decodeFailed, invalidFPS, encoderFailed, ioFailed, cancelled };
     Error(Kind kind, const std::string& message) : std::runtime_error(message), kind(kind) {}
     Kind kind;
 
@@ -59,14 +59,14 @@ std::optional<ParsedName> parseFrameName(const std::string& fileName);
 /// Case-insensitive natural order ("Logo 2" < "Logo 10"), like Finder and Explorer.
 bool naturalLess(const std::string& a, const std::string& b);
 
-enum class Format { png, mp4, webm };
+enum class Format { png, mp4, webm, dxv };
 
-/// "png", "mp4", "webm".
+/// "png", "mp4", "webm", "dxv".
 const char* formatId(Format f);
 std::optional<Format> parseFormat(const std::string& s);
-/// "PNG sequence", "MP4 (H.264)", "WebM (VP9 + alpha)".
+/// "PNG sequence", "MP4 (H.264)", "WebM (VP9 + alpha)", "Resolume (DXV 3 .mov)".
 const char* formatName(Format f);
-/// "mp4", "webm"; nullptr for PNG, whose output is a folder.
+/// "mp4", "webm", "mov"; nullptr for PNG, whose output is a folder.
 const char* formatExtension(Format f);
 
 /// `folder/NAME.ext`, or the folder `folder/NAME_png` for PNG.

@@ -26,11 +26,11 @@ public struct ExportProgress: Equatable {
     }
 }
 
-/// Converts a `FrameSequence` to a PNG sequence, MP4 or WebM.
+/// Converts a `FrameSequence` to a PNG sequence, MP4, WebM or DXV movie.
 ///
-/// Frames are decoded in parallel batches; PNGs are also encoded in parallel, video frames are handed
-/// to the encoder in order. Synchronous: call it off the main thread. `progress` is called on the
-/// calling thread, at most once per percent or every 1/30 s, and always for the last frame;
+/// Frames are decoded in parallel batches; PNGs and DXV frames are also encoded in parallel, other video
+/// frames are handed to the encoder in order. Synchronous: call it off the main thread. `progress` is called
+/// on the calling thread, at most once per percent or every 1/30 s, and always for the last frame;
 /// `isCancelled` is polled between frames.
 public final class SequenceExporter {
     public let sequence: FrameSequence
@@ -49,18 +49,17 @@ public final class SequenceExporter {
         if options.format.needsFFmpeg, ffmpeg == nil { throw ExportError.ffmpegMissing }
 
         let start = Date()
-        let first = try Self.decode(frames[0])
-        let sink: FrameSink
-        switch options.format {
-        case .png: sink = try PNGSink(directory: output)
-        case .mp4: sink = try MP4Sink(output: output, options: options, width: first.width, height: first.height)
-        case .webm: sink = try FFmpegSink(ffmpeg: ffmpeg!, output: output, options: options,
-                                          width: first.width, height: first.height)
+        let first = try Self.load(frames[0])
+        let size = (width: first.header.width, height: first.header.height)
+        let crop = options.crop ?? CropRect(x: 0, y: 0, width: size.width, height: size.height)
+        guard crop.fits(width: size.width, height: size.height) else {
+            throw ExportError.cropOutside(crop: crop.label, size: "\(size.width)×\(size.height)")
         }
 
-        var done = 0
-        var lastReport = (percent: -1, time: Date.distantPast)
-        func report() {
+        var reported = 0, lastReport = (percent: -1, time: Date.distantPast)
+        func report(_ done: Int) {
+            guard done > reported else { return }   // a DXV export that starts over catches up silently
+            reported = done
             let now = Date()
             let p = ExportProgress(done: done, total: frames.count, elapsed: now.timeIntervalSince(start))
             guard p.percent != lastReport.percent || now.timeIntervalSince(lastReport.time) >= 1 / 30 || done == frames.count
@@ -68,37 +67,39 @@ public final class SequenceExporter {
             lastReport = (p.percent, now)
             progress(p)
         }
+        /// Loads frame `i` and checks its size. Called from several threads.
+        func load(_ i: Int) throws -> VBNPayload {
+            if i == 0 { return first }
+            let frame = try Self.load(frames[i])
+            guard frame.header.width == size.width, frame.header.height == size.height else {
+                throw ExportError.sizeMismatch(frame: frames[i].url.lastPathComponent,
+                                               expected: "\(size.width)×\(size.height)",
+                                               got: "\(frame.header.width)×\(frame.header.height)")
+            }
+            return frame
+        }
 
+        if options.format == .dxv {
+            return try exportDXV(count: frames.count, crop: crop, load: load, report: report, isCancelled: isCancelled)
+        }
+
+        let sink: FrameSink
+        switch options.format {
+        case .png: sink = try PNGSink(directory: output)
+        case .mp4: sink = try MP4Sink(output: output, options: options, width: crop.width, height: crop.height)
+        case .webm: sink = try FFmpegSink(ffmpeg: ffmpeg!, output: output, options: options, width: crop.width, height: crop.height)
+        case .dxv: fatalError("handled above")
+        }
         do {
-            let batchSize = max(2, ProcessInfo.processInfo.activeProcessorCount)
-            var offset = 0
-            while offset < frames.count {
-                if isCancelled() { throw ExportError.cancelled }
-                let batch = Array(frames[offset ..< min(offset + batchSize, frames.count)])
-                // Each slot holds the decoded image for an in-order sink, or nil once a concurrent sink took it.
-                var results = [Result<VBNImage?, Error>?](repeating: nil, count: batch.count)
-                let base = offset
-                results.withUnsafeMutableBufferPointer { slots in
-                    DispatchQueue.concurrentPerform(iterations: batch.count) { i in
-                        slots[i] = Result {
-                            let image = base + i == 0 ? first : try Self.decode(batch[i])
-                            guard image.width == first.width, image.height == first.height else {
-                                throw ExportError.sizeMismatch(frame: batch[i].url.lastPathComponent,
-                                                               expected: "\(first.width)×\(first.height)",
-                                                               got: "\(image.width)×\(image.height)")
-                            }
-                            if sink.acceptsConcurrentFrames { try sink.append(image, frame: batch[i]); return nil }
-                            return image
-                        }
-                    }
-                }
-                for (i, result) in results.enumerated() {
-                    if isCancelled() { throw ExportError.cancelled }
-                    if let image = try result!.get() { try sink.append(image, frame: batch[i]) }
-                    done += 1
-                    report()
-                }
-                offset += batch.count
+            try Self.inOrder(frames.count, isCancelled: isCancelled) { i -> VBNImage? in
+                let file = try load(i)
+                let image = try Self.reading(frames[i]) { try VBNImage(file) }
+                    .cropped(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
+                if sink.acceptsConcurrentFrames { try sink.append(image, frame: frames[i]); return nil }
+                return image
+            } consume: { i, image in
+                if let image { try sink.append(image, frame: frames[i]) }
+                report(i + 1)
             }
             try sink.finish()
         } catch {
@@ -107,8 +108,62 @@ public final class SequenceExporter {
         }
     }
 
-    private static func decode(_ frame: FrameSequence.Frame) throws -> VBNImage {
-        do { return try VBNImage.decodeRGBA(data: Data(contentsOf: frame.url)) }
+    /// Opaque sequences become DXT1, half the size of DXT5. Three frames are checked first; when a later one
+    /// turns out to be transparent after all, the export starts over with alpha.
+    private func exportDXV(count: Int, crop: CropRect, load: (Int) throws -> VBNPayload, report: (Int) -> Void,
+                           isCancelled: () -> Bool) throws {
+        let frames = sequence.frames
+        let opaque = try Set([0, count / 2, count - 1]).allSatisfy { i in
+            let file = try load(i)
+            return try Self.reading(frames[i]) { try DXV.isOpaque(file, crop: crop) }
+        }
+        for alpha in opaque ? [false, true] : [true] {
+            let writer = try DXVMovieWriter(output: output, fps: options.fps, width: crop.width, height: crop.height, alpha: alpha)
+            do {
+                try Self.inOrder(count, isCancelled: isCancelled) { i in
+                    let file = try load(i)
+                    return try Self.reading(frames[i]) { try DXV.packet(file, crop: crop, alpha: alpha) }
+                } consume: { i, packet in
+                    try writer.append(packet)
+                    report(i + 1)
+                }
+                return try writer.finish()
+            } catch is DXV.NeedsAlpha where !alpha {
+                writer.abort()
+            } catch {
+                writer.abort()
+                throw error
+            }
+        }
+    }
+
+    /// Runs `produce` for every index, a batch at a time on all cores, and hands the results to `consume` in order.
+    private static func inOrder<T>(_ count: Int, isCancelled: () -> Bool, produce: (Int) throws -> T,
+                                   consume: (Int, T) throws -> Void) throws {
+        let batchSize = max(2, ProcessInfo.processInfo.activeProcessorCount)
+        for offset in stride(from: 0, to: count, by: batchSize) {
+            if isCancelled() { throw ExportError.cancelled }
+            var results = [Result<T, Error>?](repeating: nil, count: min(batchSize, count - offset))
+            results.withUnsafeMutableBufferPointer { slots in
+                DispatchQueue.concurrentPerform(iterations: slots.count) { i in
+                    slots[i] = Result { try produce(offset + i) }
+                }
+            }
+            for (i, result) in results.enumerated() {
+                if isCancelled() { throw ExportError.cancelled }
+                try consume(offset + i, result!.get())
+            }
+        }
+    }
+
+    private static func load(_ frame: FrameSequence.Frame) throws -> VBNPayload {
+        try reading(frame) { try VBNPayload(data: Data(contentsOf: frame.url)) }
+    }
+
+    /// Names the frame in decoding errors.
+    private static func reading<T>(_ frame: FrameSequence.Frame, _ body: () throws -> T) throws -> T {
+        do { return try body() }
+        catch let error as DXV.NeedsAlpha { throw error }
         catch { throw ExportError.decodeFailed(frame: frame.url.lastPathComponent, message: error.localizedDescription) }
     }
 }

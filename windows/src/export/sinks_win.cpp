@@ -485,6 +485,7 @@ std::unique_ptr<FrameSink> makeSink(const Options& options, const fs::path& outp
     case Format::png: return std::make_unique<PngSink>(output);
     case Format::mp4: return std::make_unique<Mp4Sink>(output, options, width, height);
     case Format::webm: return std::make_unique<WebmSink>(output, options, width, height);
+    case Format::dxv: break;  // written by exportSequence itself
     }
     throw Error(Error::Kind::encoderFailed, "Unknown format");
 }

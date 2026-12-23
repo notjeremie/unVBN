@@ -1,4 +1,5 @@
 import Foundation
+import VBNCore
 
 /// An ordered run of `.vbn` frames sharing a name prefix: `NAME_00000.vbn` … `NAME_00749.vbn`.
 public struct FrameSequence: Equatable {
@@ -20,6 +21,14 @@ public struct FrameSequence: Equatable {
         guard let first = numbers.first, let last = numbers.last, numbers.count < last - first + 1 else { return [] }
         let present = Set(numbers)
         return (first ... last).filter { !present.contains($0) }
+    }
+
+    /// The first frame's header (reads only its 192 bytes); nil when it can't be read.
+    public func header() -> VBNHeader? {
+        guard let first = frames.first, let handle = try? FileHandle(forReadingFrom: first.url) else { return nil }
+        defer { try? handle.close() }
+        guard let bytes = try? handle.read(upToCount: VBNHeader.size) else { return nil }
+        return try? VBNHeader(bytes: [UInt8](bytes))
     }
 
     /// Every sequence found at `url`: all sequences in a folder (not recursive), or, for a `.vbn` file,

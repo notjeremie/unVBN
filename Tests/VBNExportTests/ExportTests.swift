@@ -178,6 +178,202 @@ final class ExportTests: XCTestCase {
         }
     }
 
+    // MARK: crop
+
+    /// 8×8 frame whose red is 10 × column and green 10 × row (upright), at the given alpha.
+    private func gradientVBN(alpha: UInt8 = 255) -> Data {
+        var payload = [UInt8]()
+        for stored in 0 ..< 8 { for x in 0 ..< 8 { payload += [UInt8(x * 10), UInt8((7 - stored) * 10), 0, alpha] } }
+        return makeVBN(width: 8, height: 8, format: 0, payload: payload)
+    }
+
+    func testCroppedImageIsTheUprightRegion() throws {
+        let image = try VBNImage.decodeRGBA(data: gradientVBN()).cropped(x: 3, y: 2, width: 4, height: 5)
+        XCTAssertEqual([image.width, image.height, image.rgba.count], [4, 5, 80])
+        XCTAssertEqual(Array(image.rgba[0 ..< 4]), [30, 20, 0, 255])
+        XCTAssertEqual(Array(image.rgba[76 ..< 80]), [60, 60, 0, 255])
+    }
+
+    func testCropAppliesToEveryFormat() async throws {
+        let seq = try makeSequence(count: 2, width: 64, height: 48)
+        let crop = CropRect(x: 10, y: 6, width: 32, height: 20)
+        let png = dir.appendingPathComponent("crop")
+        try SequenceExporter(sequence: seq, options: .init(format: .png, crop: crop), output: png).run()
+        let src = try XCTUnwrap(CGImageSourceCreateWithURL(png.appendingPathComponent("LOGO_00001.png") as CFURL, nil))
+        let img = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        XCTAssertEqual([img.width, img.height], [32, 20])
+        let mp4 = dir.appendingPathComponent("crop.mp4")
+        try SequenceExporter(sequence: seq, options: .init(format: .mp4, crop: crop), output: mp4).run()
+        let movie = try await readMovie(mp4)
+        XCTAssertEqual(movie.size, CGSize(width: 32, height: 20))
+    }
+
+    func testCropOutsideFails() throws {
+        let seq = try makeSequence(count: 1, width: 8, height: 8)
+        let out = dir.appendingPathComponent("p")
+        XCTAssertThrowsError(try SequenceExporter(sequence: seq, options: .init(format: .png, crop: .init(x: 4, y: 0, width: 5, height: 8)),
+                                                  output: out).run()) {
+            XCTAssertEqual($0 as? ExportError, .cropOutside(crop: "5×8 at 4, 0", size: "8×8"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: out.path))
+    }
+
+    func testCropParsing() {
+        XCTAssertEqual(CropRect("1920x1080+40+20"), CropRect(x: 40, y: 20, width: 1920, height: 1080))
+        for bad in ["", "1920x1080", "1920x1080+1", "0x10+0+0", "10x10-1+0", "10x10+0+0+0", "ax10+0+0", "x10+0+0", "10x10+ 1+0"] {
+            XCTAssertNil(CropRect(bad), bad)
+        }
+    }
+
+    func testRegionsAreFoundBetweenBlackAndTransparency() throws {
+        // A wall frame: a large picture with a black hole and a detached speck, a small one, and faint noise.
+        let w = 203, h = 101
+        var up = [[UInt8]](repeating: [0, 0, 0, 255], count: w * h)
+        func fill(_ r: CropRect, _ c: [UInt8]) { for y in r.y ..< r.y + r.height { for x in r.x ..< r.x + r.width { up[y * w + x] = c } } }
+        let big = CropRect(x: 0, y: 3, width: 181, height: 50), small = CropRect(x: 122, y: 70, width: 79, height: 31)
+        fill(big, [90, 80, 70, 255]); fill(.init(x: 40, y: 10, width: 60, height: 30), [0, 0, 0, 255])
+        fill(.init(x: 60, y: 20, width: 20, height: 5), [255, 255, 255, 255])   // inside the hole: part of the big one
+        fill(small, [0, 0, 60, 255])
+        fill(.init(x: 5, y: 80, width: 6, height: 6), [255, 0, 0, 255])         // speck
+        fill(.init(x: 40, y: 60, width: 50, height: 35), [9, 9, 9, 255])        // nearly black
+        fill(.init(x: 95, y: 65, width: 20, height: 30), [255, 255, 255, 5])    // nearly transparent
+        let stored = (0 ..< h).reversed().flatMap { y in up[y * w ..< (y + 1) * w].flatMap { $0 } }
+        let image = try VBNImage.decodeRGBA(data: makeVBN(width: w, height: h, format: 0, payload: stored))
+        XCTAssertEqual(RegionFinder.regions(in: image), [big, small])
+        XCTAssertEqual(RegionFinder.regions(in: image.cropped(x: 0, y: 55, width: 30, height: 20)), [])
+    }
+
+    func testCropEditing() {
+        let c = CropRect(x: 100, y: 40, width: 200, height: 100)   // in a 436×180 frame
+        func drag(_ h: CropRect.Handle, _ dx: Int, _ dy: Int) -> CropRect { c.dragged(h, dx: dx, dy: dy, in: 436, 180) }
+        XCTAssertEqual(drag(.move, 9, -7), CropRect(x: 108, y: 32, width: 200, height: 100))
+        XCTAssertEqual(drag(.move, 999, 999), CropRect(x: 236, y: 80, width: 200, height: 100), "stays in the frame")
+        XCTAssertEqual(drag([.left, .top], -999, 21), CropRect(x: 0, y: 60, width: 300, height: 80))
+        XCTAssertEqual(drag([.right, .bottom], 999, -5), CropRect(x: 100, y: 40, width: 336, height: 96))
+        XCTAssertEqual(drag(.left, 999, 0).width, 4, "never collapses")
+        XCTAssertEqual(c.settingX(400, in: 436), CropRect(x: 400, y: 40, width: 36, height: 100))
+        XCTAssertEqual(c.settingWidth(9999, in: 436).width, 336)
+        XCTAssertEqual(CropRect.spanning(301, 99, 98, -5, in: 436, 180), CropRect(x: 100, y: 0, width: 200, height: 100))
+        // Odd heights: blocks are counted from the bottom.
+        for (h, dy) in [(181, 7), (182, 30), (90, 3)] {
+            XCTAssertTrue(CropRect(x: 0, y: 0, width: 20, height: h).dragged(.top, dx: 0, dy: dy, in: 436, h).isOnBlockGrid(frameHeight: h))
+        }
+        // Any drag, in frames of any size, stays inside and keeps at least one pixel.
+        for (w, h) in [(1, 1), (3, 2), (7, 5), (436, 180)] {
+            for handle: CropRect.Handle in [.move, .left, .right, .top, .bottom, [.left, .top], [.right, .bottom]] {
+                for d in [-500, -3, 0, 1, 2, 500] {
+                    let r = CropRect(x: 0, y: 0, width: w, height: h).dragged(handle, dx: d, dy: d, in: w, h)
+                    XCTAssertTrue(r.fits(width: w, height: h), "\(r) in \(w)×\(h)")
+                    XCTAssertTrue(CropRect.spanning(d, d, w / 2, h, in: w, h).fits(width: w, height: h))
+                }
+            }
+        }
+    }
+
+    // MARK: DXV
+
+    /// Undoes `DXV.packDXT1` / `packDXT5`, written from the stream's description.
+    private func unpack(_ s: [UInt8], count: Int, dxt5: Bool) -> [UInt8] {
+        var out = [UInt8](), at = 0, word: UInt32 = 0, left = 0
+        func take(_ n: Int) -> [UInt8] { defer { at += n }; return Array(s[at ..< at + n]) }
+        func u16() -> Int { let b = take(2); return Int(b[0]) | Int(b[1]) << 8 }
+        func op() -> UInt32 {
+            if left == 0 { word = take(4).reversed().reduce(0) { $0 << 8 | UInt32($1) }; left = 16 }
+            defer { word >>= 2; left -= 1 }
+            return word & 3
+        }
+        func runLength() -> Int {
+            var n = Int(take(1)[0])
+            if n == 255 { while true { let v = u16(); n += v; if v != 0xFFFF { break } } }
+            return n
+        }
+        let block = dxt5 ? 16 : 8
+        func copy(_ blocks: Int, _ n: Int) { let from = out.count - blocks * block; out += Array(out[from ..< from + n]) }
+        func distance(_ o: UInt32) -> Int { o == 1 ? 1 : o == 2 ? Int(take(1)[0]) + 2 : u16() + 0x102 }
+        func colours() {
+            let o = op()
+            if o != 0 { return copy(distance(o), 8) }
+            for _ in 0 ..< 2 { let o = op(); if o != 0 { copy(distance(o), 4) } else { out += take(4) } }
+        }
+        out += take(block)
+        var run = 0
+        while out.count < count {
+            if dxt5 {
+                if run > 0 { run -= 1; copy(1, 8) } else {
+                    switch op() {
+                    case 0: for _ in 0 ... runLength() { copy(1, 16) }; continue
+                    case 1: run = runLength(); copy(1, 8)
+                    case 2: copy(u16() + 2, 8)
+                    default: out += take(8)
+                    }
+                }
+            }
+            colours()
+        }
+        XCTAssertEqual(at, s.count, "whole stream read")
+        return out
+    }
+
+    func testDXVPackingRoundTrips() {
+        var rng = SystemRandomNumberGenerator()
+        // Few distinct values make long matches, many make literals; the long runs need extended counts.
+        for (variety, blocks) in [(1, 70_000), (2, 3000), (40, 5000), (256, 90_000)] {
+            for dxt5 in [false, true] {
+                var tex = [UInt8]()
+                for _ in 0 ..< blocks * (dxt5 ? 4 : 2) { let v = UInt8(Int.random(in: 0 ..< variety, using: &rng)); tex += [v, 0, v ^ 1, 7] }
+                let packed = dxt5 ? DXV.packDXT5(tex) : DXV.packDXT1(tex)
+                XCTAssertTrue(unpack(packed, count: tex.count, dxt5: dxt5) == tex, "variety \(variety), dxt5 \(dxt5)")
+            }
+        }
+    }
+
+    /// A 16×16 DXT5 frame of one repeated block.
+    private func blockVBN(_ block: [UInt8]) -> Data {
+        makeVBN(width: 16, height: 16, format: 3, payload: (0 ..< 16).flatMap { _ in block })
+    }
+
+    func testDXVKeepsOpaqueBlocksAndPremultipliesTheOthers() throws {
+        let whole = CropRect(x: 0, y: 0, width: 16, height: 16)
+        // Endpoint 0 < endpoint 1: legal in DXT5, but DXT1 would read it as three colours plus transparent.
+        let colour: [UInt8] = [0x00, 0x10, 0x00, 0xF8, 0b00_01_10_11, 0x55, 0xAA, 0xFF]
+        let opaque = try VBNPayload(data: blockVBN([255, 255, 0, 0, 0, 0, 0, 0] + colour))
+        let dxt1 = try DXV.texture(opaque, crop: whole, alpha: false)
+        // Endpoints swapped, indices renumbered, rows upside down.
+        XCTAssertEqual(Array(dxt1[0 ..< 8]), [0x00, 0xF8, 0x00, 0x10, 0xFF ^ 0x55, 0xAA ^ 0x55, 0x00, 0b00_01_10_11 ^ 0x55])
+        XCTAssertTrue(try DXV.isOpaque(opaque, crop: whole))
+
+        // Half-transparent white: alpha copied, colour premultiplied to grey 128.
+        let half = try VBNPayload(data: blockVBN([128, 128, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]))
+        XCTAssertFalse(try DXV.isOpaque(half, crop: whole))
+        XCTAssertThrowsError(try DXV.texture(half, crop: whole, alpha: false))
+        let dxt5 = try DXV.texture(half, crop: whole, alpha: true)
+        XCTAssertEqual(dxt5[0], 128)
+        let rgba = try BC3.decode(dxt5, width: 16, height: 16)
+        for c in 0 ..< 3 { XCTAssertEqual(Double(rgba[c]), 128, accuracy: 2) }
+    }
+
+    func testDXVMovieSizeAndAlpha() async throws {
+        // Frame 3 of 9 is transparent, which the three frames checked first don't show.
+        let seq = try makeSequence(count: 9, width: 50, height: 30) { i in (200, 100, 50, i == 3 ? 100 : 255) }
+        let out = dir.appendingPathComponent("a.mov")
+        var progress: [Int] = []
+        try SequenceExporter(sequence: seq, options: .init(format: .dxv, fps: 25), output: out).run(progress: { progress.append($0.done) })
+        XCTAssertEqual(progress.last, 9)
+        XCTAssertEqual(progress, Array(Set(progress)).sorted(), "progress never goes back")
+        XCTAssertEqual(try Data(contentsOf: out)[36 ..< 40], Data("5TXD".utf8), "restarted with alpha")
+        let track = try await AVURLAsset(url: out).loadTracks(withMediaType: .video).first
+        let video = try XCTUnwrap(track)
+        let (size, range, formats) = try await video.load(.naturalSize, .timeRange, .formatDescriptions)
+        XCTAssertEqual(size, CGSize(width: 50, height: 30))
+        XCTAssertEqual(range.duration.seconds, 9.0 / 25, accuracy: 0.0001)
+        XCTAssertEqual(formats.first.map(CMFormatDescriptionGetMediaSubType), 0x4458_4433, "DXD3")
+
+        let opaque = try makeSequence("SOLID", count: 2, width: 50, height: 30) { _ in (200, 100, 50, 255) }
+        let solid = dir.appendingPathComponent("b.mov")
+        try SequenceExporter(sequence: opaque, options: .init(format: .dxv), output: solid).run()
+        XCTAssertEqual(try Data(contentsOf: solid)[36 ..< 40], Data("1TXD".utf8))
+    }
+
     // MARK: errors
 
     func testCancelRemovesPartialOutput() throws {

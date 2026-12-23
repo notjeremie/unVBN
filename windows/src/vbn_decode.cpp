@@ -141,46 +141,84 @@ bool parseHeader(const uint8_t* b, size_t size, Header& h, std::string& error) {
     return true;
 }
 
-bool decode(const uint8_t* data, size_t size, Image& image, std::string& error) {
-    try {
-        Header h;
-        if (!parseHeader(data, size, h, error)) return false;
-        if (size - kHeaderSize < h.payloadSize) { error = "truncated payload"; return false; }
-        const uint8_t* payload = data + kHeaderSize;
-        const size_t need = h.pixelDataSize();
+namespace {
 
-        std::vector<uint8_t> unpacked;
-        const uint8_t* pixels = payload;
-        size_t available = h.payloadSize;
-        if (h.compressed) {
-            unpacked = quicklzDecompress(payload, h.payloadSize, need);
-            pixels = unpacked.data();
-            available = unpacked.size();
-        }
-        if (available < need) { error = "truncated pixel data"; return false; }
+/// The stored pixels of a .vbn file: a pointer into `data`, or into `unpacked` when they were compressed.
+/// Null on failure, with `error` set. May throw.
+const uint8_t* findPixels(const uint8_t* data, size_t size, Header& h, std::vector<uint8_t>& unpacked, std::string& error) {
+    if (!parseHeader(data, size, h, error)) return nullptr;
+    if (size - kHeaderSize < h.payloadSize) { error = "truncated payload"; return nullptr; }
+    const uint8_t* pixels = data + kHeaderSize;
+    const size_t need = h.pixelDataSize();
+    size_t available = h.payloadSize;
+    if (h.compressed) {
+        unpacked = quicklzDecompress(pixels, h.payloadSize, need);
+        pixels = unpacked.data();
+        available = unpacked.size();
+    }
+    if (available < need) { error = "truncated pixel data"; return nullptr; }
+    return pixels;
+}
 
-        // Rows are stored bottom-up (OpenGL): both paths write them straight into upright order.
-        const uint32_t w = h.width, hh = h.height;
-        const size_t row = size_t(w) * 4;
-        image.width = w; image.height = hh;
-        image.bgra.resize(row * hh);
-        if (h.dxt5) {
-            decodeBC3(pixels, w, hh, image.bgra.data());
-        } else {  // stored R, G, B, A -> B, G, R, A
-            for (uint32_t y = 0; y < hh; ++y) {
-                const uint8_t* src = pixels + size_t(hh - 1 - y) * row;
-                uint8_t* dst = image.bgra.data() + size_t(y) * row;
-                for (size_t i = 0; i < row; i += 4) {
-                    dst[i] = src[i + 2]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i]; dst[i + 3] = src[i + 3];
-                }
+void decodePixels(const Header& h, const uint8_t* pixels, Image& image) {
+    // Rows are stored bottom-up (OpenGL): both paths write them straight into upright order.
+    const uint32_t w = h.width, hh = h.height;
+    const size_t row = size_t(w) * 4;
+    image.width = w; image.height = hh;
+    image.bgra.resize(row * hh);
+    if (h.dxt5) {
+        decodeBC3(pixels, w, hh, image.bgra.data());
+    } else {  // stored R, G, B, A -> B, G, R, A
+        for (uint32_t y = 0; y < hh; ++y) {
+            const uint8_t* src = pixels + size_t(hh - 1 - y) * row;
+            uint8_t* dst = image.bgra.data() + size_t(y) * row;
+            for (size_t i = 0; i < row; i += 4) {
+                dst[i] = src[i + 2]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i]; dst[i + 3] = src[i + 3];
             }
         }
-        return true;
+    }
+}
+
+/// Runs `body`, turning exceptions into `error`.
+template <class Body>
+bool guarded(std::string& error, Body body) {
+    try {
+        return body();
     } catch (const std::bad_alloc&) {
         error = "out of memory"; return false;
     } catch (const std::exception& e) {
         error = e.what(); return false;
     }
+}
+
+}  // namespace
+
+bool decode(const uint8_t* data, size_t size, Image& image, std::string& error) {
+    return guarded(error, [&] {
+        Header h;
+        std::vector<uint8_t> unpacked;
+        const uint8_t* pixels = findPixels(data, size, h, unpacked, error);
+        if (!pixels) return false;
+        decodePixels(h, pixels, image);
+        return true;
+    });
+}
+
+bool readPayload(const uint8_t* data, size_t size, Payload& payload, std::string& error) {
+    return guarded(error, [&] {
+        std::vector<uint8_t> unpacked;
+        const uint8_t* pixels = findPixels(data, size, payload.header, unpacked, error);
+        if (!pixels) return false;
+        if (payload.header.compressed) payload.pixels = std::move(unpacked);
+        else payload.pixels.assign(pixels, pixels + payload.header.pixelDataSize());
+        return true;
+    });
+}
+
+Image decode(const Payload& payload) {
+    Image image;
+    decodePixels(payload.header, payload.pixels.data(), image);
+    return image;
 }
 
 }  // namespace vbn

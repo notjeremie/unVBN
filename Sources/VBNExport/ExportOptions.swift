@@ -7,6 +7,8 @@ public enum ExportFormat: String, CaseIterable, Identifiable {
     case mp4
     /// VP9 with alpha in WebM, encoded by the bundled ffmpeg.
     case webm
+    /// Resolume's DXV 3 in a QuickTime movie, with alpha when the frames have some.
+    case dxv
 
     public var id: String { rawValue }
 
@@ -15,6 +17,7 @@ public enum ExportFormat: String, CaseIterable, Identifiable {
         case .png: return "PNG sequence"
         case .mp4: return "MP4 (H.264)"
         case .webm: return "WebM (VP9 + alpha)"
+        case .dxv: return "Resolume (DXV 3 .mov)"
         }
     }
 
@@ -24,6 +27,7 @@ public enum ExportFormat: String, CaseIterable, Identifiable {
         case .png: return nil
         case .mp4: return "mp4"
         case .webm: return "webm"
+        case .dxv: return "mov"
         }
     }
 
@@ -88,9 +92,11 @@ public struct ExportOptions: Equatable {
     public var background: RGBColor
     /// VP9 constant quality (0 best … 63 worst) for WebM.
     public var webmCRF: Int
+    /// Region to export; nil for the whole frame.
+    public var crop: CropRect?
 
-    public init(format: ExportFormat, fps: Double = 50, background: RGBColor = .black, webmCRF: Int = 30) {
-        self.format = format; self.fps = fps; self.background = background; self.webmCRF = webmCRF
+    public init(format: ExportFormat, fps: Double = 50, background: RGBColor = .black, webmCRF: Int = 30, crop: CropRect? = nil) {
+        self.format = format; self.fps = fps; self.background = background; self.webmCRF = webmCRF; self.crop = crop
     }
 }
 
@@ -99,6 +105,7 @@ public enum ExportError: LocalizedError, Equatable {
     case noFrames(URL)
     case sizeMismatch(frame: String, expected: String, got: String)
     case decodeFailed(frame: String, message: String)
+    case cropOutside(crop: String, size: String)
     case invalidFPS(Double)
     case ffmpegMissing
     case ffmpegFailed(status: Int32, message: String)
@@ -112,6 +119,7 @@ public enum ExportError: LocalizedError, Equatable {
         case let .sizeMismatch(frame, expected, got):
             return "\(frame) is \(got), but the sequence is \(expected). All frames must have the same size."
         case let .decodeFailed(frame, message): return "Could not read \(frame): \(message)"
+        case let .cropOutside(crop, size): return "The crop (\(crop)) does not fit: the frames are \(size)."
         case .invalidFPS(let fps): return "Invalid frame rate: \(fps)."
         case .ffmpegMissing: return "WebM export needs ffmpeg, which was not found inside unVBN.app."
         case let .ffmpegFailed(status, message): return "ffmpeg failed (exit \(status)): \(message)"

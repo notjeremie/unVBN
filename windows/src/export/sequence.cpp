@@ -135,13 +135,14 @@ const char* formatId(Format f) {
     case Format::png: return "png";
     case Format::mp4: return "mp4";
     case Format::webm: return "webm";
+    case Format::dxv: return "dxv";
     }
     return "";
 }
 
 std::optional<Format> parseFormat(const std::string& s) {
     const std::string l = lowered(s);
-    for (Format f : {Format::png, Format::mp4, Format::webm})
+    for (Format f : {Format::png, Format::mp4, Format::webm, Format::dxv})
         if (l == formatId(f)) return f;
     return std::nullopt;
 }
@@ -151,6 +152,7 @@ const char* formatName(Format f) {
     case Format::png: return "PNG sequence";
     case Format::mp4: return "MP4 (H.264)";
     case Format::webm: return "WebM (VP9 + alpha)";
+    case Format::dxv: return "Resolume (DXV 3 .mov)";
     }
     return "";
 }
@@ -160,6 +162,7 @@ const char* formatExtension(Format f) {
     case Format::png: return nullptr;
     case Format::mp4: return "mp4";
     case Format::webm: return "webm";
+    case Format::dxv: return "mov";
     }
     return nullptr;
 }

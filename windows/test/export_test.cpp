@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <mutex>
 
+#include "../src/app/crop_view.h"
+#include "../src/export/dxv.h"
 #include "../src/export/yuv.h"
 #include "export_test_util.h"
 
@@ -282,7 +284,264 @@ void testYuv709() {
     CHECK(rowsOK, "banded conversion matches row by row");
 }
 
+// MARK: crop
+
+void testCrop() {
+    CHECK((vbnx::parseCrop("1920x1080+40+20") == vbnx::Crop{40, 20, 1920, 1080}), "parse crop");
+    for (const char* bad : {"", "1920x1080", "1920x1080+1", "0x10+0+0", "10x10-1+0", "10x10+0+0+0", "ax10+0+0", "x10+0+0", "10x10+ 1+0", "10x10+0+0 "})
+        CHECK(!vbnx::parseCrop(bad), bad);
+
+    // 8x8 frame whose red is 10 x column and green 10 x row (upright).
+    Bytes payload;
+    for (int stored = 0; stored < 8; ++stored)
+        for (int x = 0; x < 8; ++x) payload.insert(payload.end(), {uint8_t(x * 10), uint8_t((7 - stored) * 10), 0, 255});
+    const Bytes file = fx::makeVBN(8, 8, 0, payload);
+    vbn::Image image;
+    std::string error;
+    CHECK(vbn::decode(file.data(), file.size(), image, error), "decode");
+    image = vbnx::cropImage(std::move(image), {3, 2, 4, 5});
+    CHECK(image.width == 4 && image.height == 5 && image.bgra.size() == 80, "crop size");
+    CHECK((Bytes(image.bgra.begin(), image.bgra.begin() + 4) == Bytes{0, 20, 30, 255}), "first pixel");
+    CHECK((Bytes(image.bgra.end() - 4, image.bgra.end()) == Bytes{0, 60, 60, 255}), "last pixel");
+
+    // The encoder gets the cropped size; a crop that doesn't fit fails before anything is written.
+    TempDir dir;
+    const auto seq = makeSequence(dir.path, "LOGO", 3, 8, 8);
+    vbnx::Options options;
+    options.crop = vbnx::Crop{2, 0, 5, 8};
+    auto log = std::make_shared<RecordingSink::Log>();
+    uint32_t w = 0, h = 0;
+    vbnx::exportSequence(seq, options, dir.path / "p", nullptr, nullptr, [&](const vbnx::Options&, const fs::path&, uint32_t cw, uint32_t ch) {
+        w = cw; h = ch;
+        return std::make_unique<RecordingSink>(log, false);
+    });
+    CHECK(w == 5 && h == 8 && log->finished, "sink gets the crop's size");
+    options.crop->x = 4;
+    const auto message = expectError(Error::Kind::cropOutside, [&] {
+        vbnx::exportSequence(seq, options, dir.path / "p", nullptr, nullptr, recorder(log));
+    }, "crop outside");
+    CHECK(message == "The crop (5\xC3\x97" "8 at 4, 0) does not fit: the frames are 8\xC3\x97" "8.", "crop message");
+}
+
+void testFindRegions() {
+    // A wall frame: a large picture with a black hole and a detached speck, a small one, and faint noise.
+    vbn::Image image;
+    image.width = 203; image.height = 101;
+    for (int i = 0; i < 203 * 101; ++i) image.bgra.insert(image.bgra.end(), {0, 0, 0, 255});
+    auto fill = [&](vbnx::Crop r, RGBA c) {
+        for (int y = r.y; y < r.y + r.height; ++y)
+            for (int x = r.x; x < r.x + r.width; ++x) std::copy(c.begin(), c.end(), image.bgra.begin() + (y * 203 + x) * 4);
+    };
+    const vbnx::Crop big{0, 3, 181, 50}, small{122, 70, 79, 31};
+    fill(big, {90, 80, 70, 255}); fill({40, 10, 60, 30}, {0, 0, 0, 255});
+    fill({60, 20, 20, 5}, {255, 255, 255, 255});  // inside the hole: part of the big one
+    fill(small, {60, 0, 0, 255});
+    fill({5, 80, 6, 6}, {255, 0, 0, 255});        // speck
+    fill({40, 60, 50, 35}, {9, 9, 9, 255});       // nearly black
+    fill({95, 65, 20, 30}, {255, 255, 255, 5});   // nearly transparent
+    CHECK((vbnx::findRegions(image) == std::vector<vbnx::Crop>{big, small}), "two pictures");
+    CHECK(vbnx::findRegions(vbnx::cropImage(image, {0, 55, 30, 20})).empty(), "nothing to find");
+}
+
+void testCropEditing() {
+    using namespace vbnx;
+    const Crop c{100, 40, 200, 100};  // in a 436x180 frame
+    auto drag = [&](int handle, int dx, int dy) { return dragged(c, handle, dx, dy, 436, 180); };
+    CHECK((drag(kMove, 9, -7) == Crop{108, 32, 200, 100}), "move snaps");
+    CHECK((drag(kMove, 999, 999) == Crop{236, 80, 200, 100}), "move stays in the frame");
+    CHECK((drag(kLeft | kTop, -999, 21) == Crop{0, 60, 300, 80}), "corner");
+    CHECK((drag(kRight | kBottom, 999, -5) == Crop{100, 40, 336, 96}), "opposite corner");
+    CHECK((withX(c, 400, 436) == Crop{400, 40, 36, 100}), "typed x shrinks the region");
+    CHECK((withY(c, -1, 180) == Crop{100, 0, 200, 100}), "typed y");
+    CHECK((withWidth(c, 9000, 436) == Crop{100, 40, 336, 100}), "typed width");
+    CHECK((withHeight(c, 0, 180) == Crop{100, 40, 200, 1}), "typed height");
+    CHECK((spanning(301, 99, 98, -5, 436, 180) == Crop{100, 0, 200, 100}), "drawn backwards");
+    // Whatever the drag and the frame, the result fits.
+    for (int w : {1, 3, 4, 7, 50, 436})
+        for (int h : {1, 2, 5, 30, 181})
+            for (int d = -500; d <= 500; d += 7) {
+                for (int handle : {int(kMove), int(kLeft), int(kRight), int(kTop), int(kBottom), kLeft | kTop, kRight | kBottom})
+                    CHECK(dragged({0, 0, w, h}, handle, d, d, w, h).fits(w, h), "drag fits");
+                CHECK(spanning(d, d, w / 2, h, w, h).fits(w, h), "drawing fits");
+            }
+}
+
+void testCropView() {
+    using namespace vbnx;
+    // A video wall: 16384x2160 in a 1200x400 view is 1200x158 at y 121.
+    const CropView v(16384, 2160, 1200, 400);
+    CHECK(v.left == 0 && v.width == 1200 && v.height == 158 && v.top == 121, "fitted and centred");
+    const Crop whole{0, 0, 16384, 2160}, big{0, 0, 15360, 1536}, small{12800, 1776, 3328, 384};
+    const std::vector<Crop> regions{big, small};
+    CHECK(v.regionAt(regions, 600, 150) == big && v.regionAt(regions, 1000, 265) == small, "click selects");
+    CHECK(!v.regionAt(regions, 200, 265) && !v.regionAt(regions, 600, 50) && !v.regionAt(regions, 1200, 150), "nothing there");
+    CHECK(v.handleAt(whole, 600, 200, 8) == kNone && v.handleAt(whole, 2, 200, 8) == kLeft, "whole frame");
+    CHECK(v.handleAt(small, 1050, 265, 8) == kMove, "middle of a thin region moves it");
+    CHECK(v.handleAt(small, 934, 247, 8) == (kLeft | kTop) && v.handleAt(small, 1180, 265, 8) == kRight, "edges");
+    CHECK(v.handleAt(small, 900, 265, 8) == kNone, "outside");
+    const Crop wider = v.drag(small, kLeft, 938, 265, 881, 265);
+    CHECK(wider.x + wider.width == 16128 && wider.x % 4 == 0 && std::abs(wider.x - 12022) <= 4, "edge drag");
+    CHECK(v.drag(whole, kNone, 100, 150, 300, 250).fits(16384, 2160), "drawing");
+
+    // Averaging weighs colours by alpha: transparent red must not bleed into opaque blue.
+    vbn::Image image;
+    image.width = 4; image.height = 2;
+    for (int i = 0; i < 4; ++i) {
+        image.bgra.insert(image.bgra.end(), {200, 0, 0, 255});
+        image.bgra.insert(image.bgra.end(), {0, 0, 200, 0});
+    }
+    const vbn::Image reduced = resample(image, 2, 1, true), enlarged = resample(image, 8, 4, true);
+    CHECK((reduced.bgra == Bytes{100, 0, 0, 128, 100, 0, 0, 128}), "premultiplied average");
+    CHECK((Bytes(enlarged.bgra.begin(), enlarged.bgra.begin() + 12) == Bytes{200, 0, 0, 255, 200, 0, 0, 255, 0, 0, 0, 0}), "enlarged");
+
+    // Sizes from degenerate to large must draw without touching anything outside the view (run with ASan).
+    std::vector<uint32_t> pixels;
+    for (int w : {1, 3, 40, 300})
+        for (int h : {1, 5, 200}) {
+            const CropView tiny(4, 2, w, h);
+            tiny.draw(pixels, resample(image, tiny.width, tiny.height, true), {1, 0, 2, 1}, Crop{0, 0, 4, 2}, 1.5, 0xF0F0F0, 0x0078D4);
+            CHECK(pixels.size() == size_t(w) * h, "drawn");
+        }
+}
+
+// MARK: DXV
+
+/// Undoes packDXT1 / packDXT5, written from the stream's description.
+Bytes unpack(const Bytes& s, size_t count, bool dxt5) {
+    Bytes out;
+    size_t at = 0;
+    uint32_t word = 0;
+    int left = 0;
+    auto take = [&](size_t n) { out.insert(out.end(), s.begin() + long(at), s.begin() + long(at + n)); at += n; };
+    auto u8 = [&]() -> size_t { return s.at(at++); };
+    auto u16 = [&]() -> size_t { const size_t lo = u8(); return lo | u8() << 8; };
+    auto op = [&] {
+        if (!left) { const size_t lo = u16(); word = uint32_t(lo | u16() << 16); left = 16; }
+        const int v = int(word & 3);
+        word >>= 2; --left;
+        return v;
+    };
+    auto runLength = [&] {
+        size_t n = u8();
+        if (n == 255) for (;;) { const size_t v = u16(); n += v; if (v != 0xFFFF) break; }
+        return n;
+    };
+    const size_t block = dxt5 ? 16 : 8;
+    auto copy = [&](size_t blocks, size_t n) { for (size_t i = 0; i < n; ++i) out.push_back(out[out.size() - blocks * block]); };
+    auto distance = [&](int o) { return o == 1 ? size_t(1) : o == 2 ? u8() + 2 : u16() + 0x102; };
+    take(block);
+    size_t run = 0;
+    while (out.size() < count) {
+        if (dxt5) {
+            if (run) { --run; copy(1, 8); }
+            else {
+                const int o = op();
+                if (o == 0) { copy(1, 16 * (runLength() + 1)); continue; }
+                if (o == 1) { run = runLength(); copy(1, 8); }
+                else if (o == 2) copy(u16() + 2, 8);
+                else take(8);
+            }
+        }
+        if (const int o = op()) { copy(distance(o), 8); continue; }
+        for (int half = 0; half < 2; ++half) { if (const int o = op()) copy(distance(o), 4); else take(4); }
+    }
+    CHECK(at == s.size(), "whole stream read");
+    return out;
+}
+
+void testDXVPackingRoundTrips() {
+    std::mt19937 rng(7);
+    // Few distinct values make long matches, many make literals; the long runs need extended counts.
+    const std::pair<int, size_t> cases[] = {{1, 70000}, {2, 3000}, {40, 5000}, {256, 90000}};
+    for (auto [variety, blocks] : cases)
+        for (bool dxt5 : {false, true}) {
+            Bytes tex;
+            for (size_t i = 0; i < blocks * (dxt5 ? 4 : 2); ++i) {
+                const uint8_t v = uint8_t(rng() % unsigned(variety));
+                tex.insert(tex.end(), {v, 0, uint8_t(v ^ 1), 7});
+            }
+            CHECK(unpack(dxt5 ? vbnx::dxv::packDXT5(tex) : vbnx::dxv::packDXT1(tex), tex.size(), dxt5) == tex, "DXV packing");
+        }
+}
+
+vbn::Payload blockFrame(const Bytes& block) {
+    vbn::Payload p;
+    p.header.width = p.header.height = 16;
+    p.header.dxt5 = true;
+    for (int i = 0; i < 16; ++i) p.pixels.insert(p.pixels.end(), block.begin(), block.end());
+    return p;
+}
+
+void testDXVBlocks() {
+    const vbnx::Crop whole{0, 0, 16, 16};
+    // Endpoint 0 < endpoint 1: legal in DXT5, but DXT1 would read it as three colours plus transparent.
+    const auto opaque = blockFrame({255, 255, 0, 0, 0, 0, 0, 0, 0x00, 0x10, 0x00, 0xF8, 0x1B, 0x55, 0xAA, 0xFF});
+    const Bytes dxt1 = vbnx::dxv::texture(opaque, whole, false);
+    CHECK((Bytes(dxt1.begin(), dxt1.begin() + 8) == Bytes{0x00, 0xF8, 0x00, 0x10, 0xAA, 0xFF, 0x00, 0x4E}),
+          "endpoints swapped, indices renumbered, rows upside down");
+    CHECK(vbnx::dxv::isOpaque(opaque, whole), "opaque");
+
+    // Half-transparent white: alpha copied, colour premultiplied to grey 128.
+    const auto half = blockFrame({128, 128, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0});
+    CHECK(!vbnx::dxv::isOpaque(half, whole), "not opaque");
+    vbn::Payload tex;
+    tex.header = half.header;
+    tex.pixels = vbnx::dxv::texture(half, whole, true);
+    const vbn::Image image = vbn::decode(tex);
+    CHECK(image.bgra[3] == 128 && std::abs(image.bgra[0] - 128) <= 2 && std::abs(image.bgra[1] - 128) <= 2 && std::abs(image.bgra[2] - 128) <= 2,
+          "premultiplied");
+}
+
+void testDXVMovie() {
+    TempDir dir;
+    // Frame 3 of 9 is transparent, which the three frames checked first don't show.
+    const auto seq = makeSequence(dir.path, "A", 9, 50, 30, [](int i) { return RGBA{200, 100, 50, uint8_t(i == 3 ? 100 : 255)}; });
+    const auto solid = makeSequence(dir.path, "B", 2, 50, 30, [](int) { return RGBA{200, 100, 50, 255}; });
+    vbnx::Options options;
+    options.format = Format::dxv;
+    std::vector<int> progress;
+    vbnx::exportSequence(seq, options, dir.path / "a.mov", [&](const vbnx::Progress& p) { progress.push_back(p.done); });
+    vbnx::exportSequence(solid, options, dir.path / "b.mov");
+    CHECK(std::is_sorted(progress.begin(), progress.end()) && progress.back() == 9, "DXV progress never goes back");
+    auto tag = [&](const char* name) {
+        std::ifstream in(dir.path / name, std::ios::binary);
+        char b[4] = {};
+        in.seekg(36).read(b, 4);
+        return std::string(b, 4);
+    };
+    CHECK(tag("a.mov") == "5TXD", "restarted with alpha");
+    CHECK(tag("b.mov") == "1TXD", "opaque");
+    int done = 0;
+    expectError(Error::Kind::cancelled, [&] {
+        vbnx::exportSequence(seq, options, dir.path / "c.mov", [&](const vbnx::Progress& p) { done = p.done; }, [&] { return done >= 2; });
+    }, "cancel DXV");
+    CHECK(!fs::exists(dir.path / "c.mov"), "partial movie removed");
+}
+
 }  // namespace
+
+/// `export_test export IN OUT FORMAT [CROP]`: DXV only off Windows; compared with the macOS tool's output by hand.
+int exportOne(int argc, char** argv) {
+    vbnx::Options options;
+    options.format = vbnx::parseFormat(argv[4]).value();
+    if (argc > 5) options.crop = vbnx::parseCrop(argv[5]).value();
+    vbnx::exportSequence(vbnx::findSequences(argv[2]).at(0), options, argv[3]);
+    return 0;
+}
+
+/// `export_test view FRAME.vbn WIDTH HEIGHT OUT.ppm`: the crop window's preview with the smallest picture
+/// selected and the largest hovered, to look at.
+int drawView(char** argv) {
+    const vbn::Image image = vbn::decode(vbnx::loadFrame({argv[2], std::nullopt}));
+    const auto regions = vbnx::findRegions(image);
+    const vbnx::CropView view(int(image.width), int(image.height), std::stoi(argv[3]), std::stoi(argv[4]));
+    std::vector<uint32_t> pixels;
+    view.draw(pixels, vbnx::resample(image, view.width, view.height, true), regions.back(), regions.front(), 1, 0xF0F0F0, 0x0078D4);
+    std::ofstream out(argv[5], std::ios::binary);
+    out << "P6 " << view.viewWidth << ' ' << view.viewHeight << " 255\n";
+    for (uint32_t p : pixels) out << char(p >> 16) << char(p >> 8) << char(p);
+    return 0;
+}
 
 /// `export_test fixture DIR`: writes two small sequences (LOGO, 12 frames; Intro, 5 frames) into DIR, for
 /// the CLI smoke test in CI.
@@ -296,6 +555,8 @@ int writeFixture(const char* dir) {
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "fixture") return writeFixture(argv[2]);
+    if (argc == 6 && std::string(argv[1]) == "view") return drawView(argv);
+    if (argc >= 5 && std::string(argv[1]) == "export") return exportOne(argc, argv);
     testParseFrameNames();
     testNaturalOrder();
     testFindGroupsSortsAndReportsGaps();
@@ -309,6 +570,13 @@ int main(int argc, char** argv) {
     testCancelAborts();
     testBatchContinuesAfterFailureAndCountsAllFrames();
     testBatchCancelStopsTheRest();
+    testCrop();
+    testFindRegions();
+    testCropEditing();
+    testCropView();
+    testDXVPackingRoundTrips();
+    testDXVBlocks();
+    testDXVMovie();
 #ifdef _WIN32
     runWindowsEncoderTests();
 #endif

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import VBNCore
 import VBNExport
 
 /// State of the export panel: the sequences found in what was dropped, the chosen settings and the job.
@@ -9,10 +10,14 @@ import VBNExport
 @MainActor
 final class ExportModel: ObservableObject {
     @Published var sequences: [FrameSequence] = []
-    @Published var selected = 0
+    @Published var selected = 0 { didSet { dropCropIfItNoLongerFits() } }
     @Published private(set) var isBatch = false
     /// Missing frame numbers per sequence, counted once at load (the view redraws on every progress tick).
     @Published private(set) var missingCounts: [Int] = []
+    /// First frame's header per sequence, for the frame size; nil when it can't be read.
+    @Published private(set) var headers: [VBNHeader?] = []
+    /// Region to export; nil for the whole frame.
+    @Published var crop: CropRect?
     /// While a batch runs: the sequence being exported, 1-based.
     @Published private(set) var batchIndex: Int?
     private var isLoading = false
@@ -29,6 +34,13 @@ final class ExportModel: ObservableObject {
     private var job: Task<Void, Never>?
 
     var sequence: FrameSequence? { sequences.indices.contains(selected) ? sequences[selected] : nil }
+    /// Header of the sequence the crop editor previews: the selected one, or a batch's first.
+    var header: VBNHeader? { headers.indices.contains(selected) ? headers[selected] : nil }
+    /// Sequences of the batch the crop does not fit; they will fail, the others export.
+    var cropMisfits: Int {
+        guard isBatch, let crop else { return 0 }
+        return headers.filter { h in h.map { !crop.fits(width: $0.width, height: $0.height) } ?? false }.count
+    }
     var isRunning: Bool { progress != nil }
 
     /// Frames and missing frame numbers of what Export exports: every sequence in a batch, else the selected one.
@@ -49,18 +61,31 @@ final class ExportModel: ObservableObject {
             errorMessage = scan.problems.isEmpty ? nil : scan.problems.joined(separator: "\n")
             guard !scan.found.isEmpty else { return }
             sequences = scan.found
+            headers = scan.headers
             missingCounts = scan.found.map(\.missingNumbers.count)
             selected = 0
             isBatch = urls.count > 1
         }
     }
 
-    private nonisolated static func scan(_ urls: [URL]) -> (found: [FrameSequence], problems: [String]) {
+    func editCrop() {
+        guard let sequence, let header else { return }
+        CropWindow.show(sequence: sequence, width: header.width, height: header.height, crop: crop, format: format,
+                        isBatch: isBatch) { [weak self] in self?.crop = $0 }
+    }
+
+    /// The crop is kept from one sequence to the next while it fits.
+    private func dropCropIfItNoLongerFits() {
+        CropWindow.close()   // it shows the previous sequence
+        if let c = crop, let h = header, !c.fits(width: h.width, height: h.height) { crop = nil }
+    }
+
+    private nonisolated static func scan(_ urls: [URL]) -> (found: [FrameSequence], headers: [VBNHeader?], problems: [String]) {
         var found: [FrameSequence] = [], problems: [String] = []
         for url in urls {
             do { found += try FrameSequence.find(at: url) } catch { problems.append(error.localizedDescription) }
         }
-        return (found, problems)
+        return (found, found.map { $0.header() }, problems)
     }
 
     func chooseAndExport() {
@@ -73,7 +98,7 @@ final class ExportModel: ObservableObject {
             guard let sequence, let output = askDestination(for: sequence) else { return }
             jobs = [(sequence, output)]
         }
-        var options = ExportOptions(format: format, fps: fps)
+        var options = ExportOptions(format: format, fps: fps, crop: crop)
         options.background = rgb(background)
 
         progress = ExportProgress(done: 0, total: jobs.reduce(0) { $0 + $1.sequence.frames.count }, elapsed: 0)
@@ -207,7 +232,7 @@ struct MainView: View {
             .foregroundStyle(.secondary)
         }
         .padding(20)
-        .frame(width: 480, height: 400, alignment: .topLeading)
+        .frame(width: 480, height: 430, alignment: .topLeading)
     }
 
     private var dropZone: some View {
@@ -265,6 +290,19 @@ struct MainView: View {
             LabeledContent("Frames") {
                 let counts = model.frameCounts
                 Text("\(counts.frames)" + (counts.missing > 0 ? " (\(counts.missing) missing, skipped)" : ""))
+            }
+            if let header = model.header {
+                LabeledContent("Crop") {
+                    HStack(spacing: 8) {
+                        Text(model.crop?.label ?? "Off (\(header.width)×\(header.height))").monospacedDigit()
+                        Button(model.crop == nil ? "Set\u{2026}" : "Edit\u{2026}") { model.editCrop() }.controlSize(.small)
+                        if model.crop != nil { Button("Remove") { model.crop = nil }.controlSize(.small) }
+                    }
+                }
+                if model.cropMisfits > 0 {
+                    Text("The crop does not fit \(model.cropMisfits) of the \(model.sequences.count) sequences; they will be skipped.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
             }
             Picker("Format", selection: $model.format) {
                 ForEach(ExportFormat.allCases) { f in

@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "crop.h"
 #include "sequence.h"
 #include "vbn_decode.h"
 
@@ -30,6 +31,8 @@ struct Options {
     RGB background;
     /// VP9 constant quality (0 best ... 63 worst) for WebM.
     int webmCRF = 30;
+    /// Region to export; none for the whole frame.
+    std::optional<Crop> crop;
 };
 
 /// 50 -> "50", 29.97 -> "29.97", 23.976 -> "23.976".
@@ -73,14 +76,17 @@ public:
 using SinkFactory =
     std::function<std::unique_ptr<FrameSink>(const Options&, const fs::path& output, uint32_t width, uint32_t height)>;
 
-/// The platform's encoders (sinks_win.cpp).
+/// The platform's encoders (sinks_win.cpp): every format but DXV.
 std::unique_ptr<FrameSink> makeSink(const Options& options, const fs::path& output, uint32_t width, uint32_t height);
 
 using ProgressFn = std::function<void(const Progress&)>;
 using CancelledFn = std::function<bool()>;
 
-/// Converts a sequence to a PNG sequence, MP4 or WebM. Frames are decoded in parallel batches; PNGs are
-/// also encoded in parallel, video frames are handed to the encoder in order. Synchronous: call it off the
+/// Reads and unpacks one frame. Throws Error.
+vbn::Payload loadFrame(const Frame& frame);
+
+/// Converts a sequence to a PNG sequence, MP4, WebM or DXV movie. Frames are decoded in parallel batches; PNGs
+/// and DXV frames are also encoded in parallel, other video frames are handed to the encoder in order. Synchronous: call it off the
 /// UI thread. `progress` is called on the calling thread at most once per percent or every 1/30 s, and
 /// always for the last frame; `cancelled` is polled between frames. Throws Error.
 void exportSequence(const Sequence& sequence, const Options& options, const fs::path& output,

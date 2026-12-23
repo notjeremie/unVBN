@@ -9,6 +9,8 @@
 #include <future>
 #include <thread>
 
+#include "dxv.h"
+
 namespace vbnx {
 
 std::optional<RGB> parseHexColor(const std::string& s) {
@@ -75,76 +77,103 @@ using Clock = std::chrono::steady_clock;
 
 double secondsSince(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
 
-vbn::Image decodeFrame(const Frame& frame) {
+/// Runs `produce(i)` for every index, a batch at a time with one thread each, and hands the results to
+/// `consume(i, result)` in order on this thread. With `ahead`, the next batch is produced while this one is
+/// consumed (two batches in memory). An index's exception is rethrown when its turn comes.
+template <class T, class Produce, class Consume>
+void inOrder(size_t count, size_t batchSize, bool ahead, const std::function<bool()>& isCancelled, Produce produce,
+             Consume consume) {
+    struct Batch {
+        std::vector<T> results;
+        std::vector<std::exception_ptr> errors;
+    };
+    auto run = [&](size_t offset) {
+        const size_t n = std::min(batchSize, count - offset);
+        Batch b{std::vector<T>(n), std::vector<std::exception_ptr>(n)};
+        auto work = [&](size_t i) {
+            try {
+                b.results[i] = produce(offset + i);
+            } catch (...) {
+                b.errors[i] = std::current_exception();
+            }
+        };
+        std::vector<std::thread> threads;
+        for (size_t i = 1; i < n; ++i) threads.emplace_back(work, i);
+        work(0);
+        for (auto& t : threads) t.join();
+        return b;
+    };
+    std::future<Batch> upcoming;
+    for (size_t offset = 0; offset < count;) {
+        if (isCancelled()) throw Error::cancelled();
+        Batch batch = upcoming.valid() ? upcoming.get() : run(offset);
+        const size_t next = offset + batch.results.size();
+        if (ahead && next < count) upcoming = std::async(std::launch::async, run, next);
+        for (size_t i = 0; i < batch.results.size(); ++i) {
+            if (isCancelled()) throw Error::cancelled();
+            if (batch.errors[i]) std::rethrow_exception(batch.errors[i]);
+            consume(offset + i, std::move(batch.results[i]));
+            batch.results[i] = T{};
+        }
+        offset = next;
+    }
+}
+
+}  // namespace
+
+vbn::Payload loadFrame(const Frame& frame) {
     const std::string name = utf8(frame.path.filename());
     std::ifstream in(frame.path, std::ios::binary | std::ios::ate);
     if (!in) throw Error(Error::Kind::decodeFailed, "Could not read " + name + ": cannot open the file");
     std::vector<uint8_t> data(size_t(in.tellg()));
     if (!in.seekg(0).read(reinterpret_cast<char*>(data.data()), std::streamsize(data.size())))
         throw Error(Error::Kind::decodeFailed, "Could not read " + name + ": read error");
-    vbn::Image image;
+    vbn::Payload payload;
     std::string error;
-    if (!vbn::decode(data.data(), data.size(), image, error))
+    if (!vbn::readPayload(data.data(), data.size(), payload, error))
         throw Error(Error::Kind::decodeFailed, "Could not read " + name + ": " + error);
-    return image;
+    return payload;
 }
-
-}  // namespace
 
 void exportSequence(const Sequence& sequence, const Options& options, const fs::path& output,
                     const ProgressFn& progress, const CancelledFn& cancelled, const SinkFactory& sinkFactory) {
     if (!validFps(options.fps)) throw Error(Error::Kind::invalidFPS, "Invalid frame rate: " + fpsString(options.fps) + ".");
     const auto& frames = sequence.frames;
     if (frames.empty()) throw Error::noFrames(sequence.directory);
-    auto isCancelled = [&] { return cancelled && cancelled(); };
+    const std::function<bool()> isCancelled = [&] { return cancelled && cancelled(); };
 
     const auto start = Clock::now();
-    vbn::Image first = decodeFrame(frames[0]);
-    const uint32_t width = first.width, height = first.height;
-    std::unique_ptr<FrameSink> sink = sinkFactory(options, output, width, height);
-    const bool concurrent = sink->acceptsConcurrentFrames();
+    const vbn::Payload first = loadFrame(frames[0]);
+    const uint32_t width = first.header.width, height = first.header.height;
+    const Crop crop = options.crop.value_or(Crop{0, 0, int(width), int(height)});
+    if (!crop.fits(int(width), int(height)))
+        throw Error(Error::Kind::cropOutside,
+                    "The crop (" + cropLabel(crop) + ") does not fit: the frames are " + sizeText(width, height) + ".");
 
-    // Frames decoded at once: one per core, within about 1 GB of decoded pixels (a 16384x2160 frame is
-    // 141 MB). In-order sinks decode the next batch while the encoder takes this one: two batches in memory.
-    const size_t frameBytes = std::max<size_t>(1, size_t(width) * height * 4);
-    const size_t budget = (size_t(1) << 30) / (concurrent ? 1 : 2);
-    const size_t batchSize = std::clamp<size_t>(budget / frameBytes, 1, std::max(2u, std::thread::hardware_concurrency()));
-
-    // Each slot holds the decoded image for an in-order sink (empty once a concurrent sink took it) or the
-    // error that frame raised.
-    struct Batch {
-        std::vector<vbn::Image> images;
-        std::vector<std::exception_ptr> errors;
+    // Loads frame `i` and checks its size. Called from several threads.
+    auto load = [&](size_t i) {
+        if (i == 0) return first;
+        vbn::Payload frame = loadFrame(frames[i]);
+        if (frame.header.width != width || frame.header.height != height)
+            throw Error(Error::Kind::sizeMismatch,
+                        utf8(frames[i].path.filename()) + " is " + sizeText(frame.header.width, frame.header.height) +
+                            ", but the sequence is " + sizeText(width, height) + ". All frames must have the same size.");
+        return frame;
     };
-    auto decodeBatch = [&](size_t offset) {
-        const size_t count = std::min(batchSize, frames.size() - offset);
-        Batch b{std::vector<vbn::Image>(count), std::vector<std::exception_ptr>(count)};
-        auto work = [&](size_t i) {
-            try {
-                const size_t index = offset + i;
-                vbn::Image image = index == 0 ? std::move(first) : decodeFrame(frames[index]);
-                if (image.width != width || image.height != height)
-                    throw Error(Error::Kind::sizeMismatch,
-                                utf8(frames[index].path.filename()) + " is " + sizeText(image.width, image.height) +
-                                    ", but the sequence is " + sizeText(width, height) + ". All frames must have the same size.");
-                if (concurrent) sink->append(image, frames[index]);
-                else b.images[i] = std::move(image);
-            } catch (...) {
-                b.errors[i] = std::current_exception();
-            }
-        };
-        std::vector<std::thread> threads;
-        for (size_t i = 1; i < count; ++i) threads.emplace_back(work, i);
-        work(0);
-        for (auto& t : threads) t.join();
-        return b;
+
+    // Frames in work at once: one per core, within about 1 GB of decoded pixels (a 16384x2160 frame is 141 MB).
+    const size_t frameBytes = std::max<size_t>(1, size_t(width) * height * 4);
+    auto batchSize = [&](size_t batchesInMemory) {
+        return std::clamp<size_t>((size_t(1) << 30) / batchesInMemory / frameBytes, 1, std::max(2u, std::thread::hardware_concurrency()));
     };
 
     const int total = int(frames.size());
-    int done = 0, lastPercent = -1;
+    int reported = 0, lastPercent = -1;
     auto lastTime = start - std::chrono::hours(1);
-    auto report = [&] {
-        if (!progress) return;
+    auto report = [&](size_t frame) {
+        const int done = int(frame) + 1;
+        if (!progress || done <= reported) return;  // a DXV export that starts over catches up silently
+        reported = done;
         const Progress p{done, total, secondsSince(start)};
         const auto now = Clock::now();
         if (p.percent() == lastPercent && now - lastTime < std::chrono::milliseconds(33) && done != total) return;
@@ -153,25 +182,42 @@ void exportSequence(const Sequence& sequence, const Options& options, const fs::
         progress(p);
     };
 
-    try {
-        std::future<Batch> ahead;  // the next batch, decoding while this one is encoded
-        for (size_t offset = 0; offset < frames.size();) {
-            if (isCancelled()) throw Error::cancelled();
-            Batch batch = ahead.valid() ? ahead.get() : decodeBatch(offset);
-            const size_t next = offset + batch.images.size();
-            if (!concurrent && next < frames.size()) ahead = std::async(std::launch::async, decodeBatch, next);
-            for (size_t i = 0; i < batch.images.size(); ++i) {
-                if (isCancelled()) throw Error::cancelled();
-                if (batch.errors[i]) std::rethrow_exception(batch.errors[i]);
-                if (!concurrent) {
-                    sink->append(batch.images[i], frames[offset + i]);
-                    batch.images[i] = {};
-                }
-                ++done;
-                report();
+    if (options.format == Format::dxv) {
+        // Opaque sequences become DXT1, half the size of DXT5. Three frames are checked first; when a later one
+        // turns out to be transparent after all, the export starts over with alpha.
+        bool alpha = false;
+        for (size_t i : {size_t(0), frames.size() / 2, frames.size() - 1}) alpha = alpha || !dxv::isOpaque(load(i), crop);
+        for (;; alpha = true) {
+            dxv::MovieWriter writer(output, options.fps, crop.width, crop.height, alpha);
+            try {
+                inOrder<dxv::Bytes>(frames.size(), batchSize(1), false, isCancelled,
+                                    [&](size_t i) { return dxv::packet(load(i), crop, alpha); },
+                                    [&](size_t i, dxv::Bytes packet) { writer.append(packet); report(i); });
+                writer.finish();
+                return;
+            } catch (const dxv::NeedsAlpha&) {
+                writer.abort();
+            } catch (...) {
+                writer.abort();
+                throw;
             }
-            offset = next;
         }
+    }
+
+    std::unique_ptr<FrameSink> sink = sinkFactory(options, output, uint32_t(crop.width), uint32_t(crop.height));
+    const bool concurrent = sink->acceptsConcurrentFrames();
+    try {
+        inOrder<vbn::Image>(frames.size(), batchSize(concurrent ? 1 : 2), !concurrent, isCancelled,
+                            [&](size_t i) {
+                                vbn::Image image = cropImage(vbn::decode(load(i)), crop);
+                                if (!concurrent) return image;
+                                sink->append(image, frames[i]);
+                                return vbn::Image{};
+                            },
+                            [&](size_t i, vbn::Image image) {
+                                if (!concurrent) sink->append(image, frames[i]);
+                                report(i);
+                            });
         sink->finish();
     } catch (...) {
         sink->abort();

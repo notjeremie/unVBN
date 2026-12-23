@@ -1,6 +1,6 @@
 # unVBN for Windows: a WIC codec (unvbn_wic.dll) so Windows can open Vizrt .vbn images, the export tools
 # (unvbn.exe, the CLI, and unvbn-export.exe, the export window), plus tests.
-#   cmake -S windows -B build -A x64 -DUNVBN_VERSION=0.3.3 ^
+#   cmake -S windows -B build -A x64 -DUNVBN_VERSION=0.4.0 ^
 #     -DCMAKE_TOOLCHAIN_FILE=%VCPKG_ROOT%/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static
 #   cmake --build build --config Release
 # vcpkg (manifest vcpkg.json) supplies libvpx and libwebm, linked statically. Use arm64-windows-static for ARM64.
@@ -30,8 +30,10 @@ endif()
 add_executable(test_decode test/test_decode.cpp)
 target_link_libraries(test_decode PRIVATE vbn_decode)
 
-# Export core: sequence scanning, naming, the parallel exporter and batch runner, BT.709 conversion.
-add_library(vbn_export STATIC src/export/sequence.cpp src/export/exporter.cpp src/export/yuv.cpp)
+# Export core: sequence scanning, naming, the parallel exporter and batch runner, BT.709 conversion,
+# cropping, and the DXV (Resolume) encoder and movie writer.
+add_library(vbn_export STATIC src/export/sequence.cpp src/export/exporter.cpp src/export/yuv.cpp
+            src/export/crop.cpp src/export/dxv.cpp)
 target_include_directories(vbn_export PUBLIC src)
 target_link_libraries(vbn_export PUBLIC vbn_decode)
 if(MSVC)
@@ -46,7 +48,7 @@ if(NOT WIN32)
   target_sources(vbn_export PRIVATE src/export/sinks_none.cpp)
   find_package(Threads REQUIRED)
   target_link_libraries(vbn_export PUBLIC Threads::Threads)
-  add_executable(export_test test/export_test.cpp)
+  add_executable(export_test test/export_test.cpp src/app/crop_view.cpp)
   target_link_libraries(export_test PRIVATE vbn_export)
 endif()
 
@@ -86,12 +88,12 @@ if(WIN32)
   target_compile_options(unvbn PRIVATE /utf-8)
   target_link_libraries(unvbn PRIVATE vbn_export)
 
-  add_executable(unvbn-export WIN32 src/app/app.cpp src/app/app.rc)
+  add_executable(unvbn-export WIN32 src/app/app.cpp src/app/crop_window.cpp src/app/crop_view.cpp src/app/app.rc)
   unvbn_shipped(unvbn-export)
   target_compile_options(unvbn-export PRIVATE /utf-8)
   # The manifest comes from app.rc (common controls v6, per-monitor DPI).
   target_link_options(unvbn-export PRIVATE /MANIFEST:NO)
-  target_link_libraries(unvbn-export PRIVATE vbn_export comctl32 comdlg32 shell32 ole32 uuid)
+  target_link_libraries(unvbn-export PRIVATE vbn_export comctl32 comdlg32 shell32 gdi32 ole32 uuid)
 
   # THIRD_PARTY_NOTICES.txt next to the binaries (the MSI installs it): the licences of what is linked in.
   find_file(VPX_COPYRIGHT copyright PATHS ${VPX_INCLUDE_DIR}/../share/libvpx NO_DEFAULT_PATH REQUIRED)
@@ -111,7 +113,7 @@ ${_vpx_license}
 ${_webm_license}
 ")
 
-  add_executable(export_test test/export_test.cpp test/export_test_win.cpp)
+  add_executable(export_test test/export_test.cpp test/export_test_win.cpp src/app/crop_view.cpp)
   target_compile_options(export_test PRIVATE /utf-8)
   target_link_libraries(export_test PRIVATE vbn_export)
 endif()

@@ -3,7 +3,7 @@
 # unVBN
 
 Opens Vizrt Viz Artist / Viz Engine `.vbn` images on macOS and Windows, and converts `.vbn` animations
-to PNG, MP4 or WebM.
+to PNG, MP4, WebM or Resolume (DXV) movies.
 
 **[Download the latest release](https://github.com/notjeremie/unVBN/releases/latest)**
 
@@ -29,6 +29,11 @@ frame rate (50 fps by default), then export:
 - **WebM**: keeps transparency, plays in Chrome and Firefox.
 - **MP4**: no transparency; transparent areas go on a background colour (black by default).
 - **PNG**: one image per frame, with transparency.
+- **Resolume**: a DXV 3 `.mov` for Resolume Arena and Avenue, with transparency. Original quality is kept
+  wherever the frame is opaque.
+
+To export only part of the frame, use *Crop*: click a picture surrounded by black or transparency, drag a
+region, or type exact pixels.
 
 Several folders can be exported at once, with the same settings. On Windows 11, *Export with unVBN…* is
 under *Show more options*.
@@ -39,6 +44,7 @@ There is also a command line, `unvbn` (on Windows it is installed on the PATH; o
 ```sh
 unvbn LOGO_FOLDER -f webm               # -> LOGO.webm next to the folder
 unvbn LOGO_FOLDER -f mp4 --fps 25
+unvbn WALL_FOLDER -f dxv --crop 1920x1080+0+0   # width x height + left + top
 unvbn --help
 ```
 
@@ -47,7 +53,8 @@ unvbn --help
 - Exported videos have no sound: `.vbn` animations don't contain any.
 - The Windows *Photos* app can't open `.vbn`; double-click uses Windows Photo Viewer instead.
 - MP4 on Windows is limited to 8192 pixels per side, and to 4096×2304 in area on Windows 10 (8192×4320 on
-  Windows 11). Export bigger animations, such as a video wall, as WebM or PNG.
+  Windows 11). Crop bigger animations, such as a video wall, or export them as WebM, PNG or DXV.
+- VLC shows DXV movies slanted when their width is not a multiple of 16; Resolume plays them correctly.
 
 ## License
 

@@ -53,14 +53,13 @@ public struct VBNHeader: Equatable {
     }
 }
 
-/// A decoded `.vbn` image: RGBA8, non-premultiplied, rows top-down (upright).
-public struct VBNImage {
-    public let width: Int
-    public let height: Int
-    public let rgba: [UInt8]
+/// A `.vbn` file's pixel data as stored (rows bottom-up, RGBA8 or DXT5 blocks), QuickLZ undone.
+public struct VBNPayload {
     public let header: VBNHeader
+    /// At least `header.pixelDataSize` bytes.
+    public let pixels: [UInt8]
 
-    public static func decodeRGBA(data: Data) throws -> VBNImage {
+    public init(data: Data) throws {
         let bytes = [UInt8](data)
         let header = try VBNHeader(bytes: bytes)
         let start = VBNHeader.size
@@ -72,7 +71,26 @@ public struct VBNImage {
         guard payload.count >= header.pixelDataSize else {
             throw VBNError.truncated("pixel data: \(header.pixelDataSize) bytes expected, \(payload.count) present")
         }
+        self.header = header; pixels = payload
+    }
+}
 
+/// A decoded `.vbn` image: RGBA8, non-premultiplied, rows top-down (upright).
+public struct VBNImage {
+    public let width: Int
+    public let height: Int
+    public let rgba: [UInt8]
+    /// The source file's header (its size is the whole frame's, also after `cropped`).
+    public let header: VBNHeader
+
+    public static func decodeRGBA(data: Data) throws -> VBNImage { try VBNImage(VBNPayload(data: data)) }
+
+    private init(width: Int, height: Int, rgba: [UInt8], header: VBNHeader) {
+        self.width = width; self.height = height; self.rgba = rgba; self.header = header
+    }
+
+    public init(_ file: VBNPayload) throws {
+        let header = file.header, payload = file.pixels
         let w = header.width, h = header.height
         let stored: [UInt8]
         switch header.pixelFormat {
@@ -91,7 +109,17 @@ public struct VBNImage {
             let s = (h - 1 - y) * row
             upright.replaceSubrange(y * row ..< (y + 1) * row, with: stored[s ..< s + row])
         }
-        return VBNImage(width: w, height: h, rgba: upright, header: header)
+        self.init(width: w, height: h, rgba: upright, header: header)
+    }
+
+    /// A region of the image, in upright pixels. It must lie inside the image.
+    public func cropped(x: Int, y: Int, width w: Int, height h: Int) -> VBNImage {
+        precondition(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height)
+        if w == width, h == height { return self }
+        var out = [UInt8]()
+        out.reserveCapacity(w * h * 4)
+        for row in y ..< y + h { out += rgba[(row * width + x) * 4 ..< (row * width + x + w) * 4] }
+        return VBNImage(width: w, height: h, rgba: out, header: header)
     }
 
     /// Decodes a `.vbn` file into an upright CGImage with (non-premultiplied) alpha.

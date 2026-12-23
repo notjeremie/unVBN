@@ -18,6 +18,7 @@
 #include <optional>
 #include <thread>
 
+#include "crop_window.h"
 #include "export/exporter.h"
 #include "resource.h"
 
@@ -32,7 +33,7 @@ constexpr UINT WM_APP_DONE = WM_APP + 3;     // lParam: BatchResult*, owned by t
 constexpr wchar_t kClass[] = L"unVBN.ExportWindow";
 constexpr ULONG_PTR kCopyDataPaths = 0x564E4250;  // 'VNBP': NUL-separated UTF-16 paths
 const double kFrameRates[] = {23.976, 24, 25, 29.97, 30, 50, 59.94, 60};
-const Format kFormats[] = {Format::png, Format::mp4, Format::webm};
+const Format kFormats[] = {Format::png, Format::mp4, Format::webm, Format::dxv};
 constexpr int kDefaultFps = 5;     // 50 fps
 constexpr int kDefaultFormat = 2;  // WebM, as on the Mac
 
@@ -43,6 +44,7 @@ struct Row {
     Sequence sequence;
     std::string size;  // "1920×1080 DXT5", from the first frame's header
     size_t missing = 0;
+    std::optional<vbn::Header> header;
 };
 
 struct Scan {
@@ -77,6 +79,7 @@ struct App {
     } pending;
     std::vector<fs::path> lastOutputs;
 
+    std::optional<Crop> crop;
     COLORREF background = RGB(0, 0, 0);
     COLORREF customColors[16]{};
     std::string error;
@@ -111,6 +114,15 @@ int dlu(int x) {
     return r.right;
 }
 
+/// The first ticked sequence whose size is known: the one the crop window previews.
+const Row* cropRow() {
+    for (size_t i : checkedRows())
+        if (app.rows[i].header) return &app.rows[i];
+    return nullptr;
+}
+
+bool cropFits(const Row& r) { return !app.crop || !r.header || app.crop->fits(int(r.header->width), int(r.header->height)); }
+
 // MARK: state -> controls
 
 void updateControls() {
@@ -124,6 +136,25 @@ void updateControls() {
     InvalidateRect(item(IDC_BG_SWATCH), nullptr, TRUE);
 
     const auto checked = checkedRows();
+    // The crop is kept from one sequence to the next while it fits.
+    const Row* previewed = cropRow();
+    if (previewed && !cropFits(*previewed)) app.crop.reset();
+    std::string crop;
+    if (app.crop) {
+        crop = cropLabel(*app.crop);
+        const auto misfits = std::count_if(checked.begin(), checked.end(), [](size_t i) { return !cropFits(app.rows[i]); });
+        if (misfits) crop += " (too large for " + std::to_string(misfits) + ": skipped)";
+    } else if (previewed) {
+        crop = "Off (" + std::to_string(previewed->header->width) + "\xC3\x97" + std::to_string(previewed->header->height) + ")";
+    } else {
+        crop = "Off";
+    }
+    setText(IDC_CROP_TEXT, crop);
+    setText(IDC_CROP_EDIT, app.crop ? "Edit\xE2\x80\xA6" : "Set\xE2\x80\xA6");
+    EnableWindow(item(IDC_CROP_LABEL), idle);
+    EnableWindow(item(IDC_CROP_TEXT), idle);
+    EnableWindow(item(IDC_CROP_EDIT), idle && previewed);
+    EnableWindow(item(IDC_CROP_REMOVE), idle && app.crop);
     setText(IDOK, app.running ? (app.cancel ? "Cancelling\xE2\x80\xA6" : "Cancel")
                               : (checked.size() > 1 ? "Export All\xE2\x80\xA6" : "Export\xE2\x80\xA6"));
     EnableWindow(item(IDOK), app.running ? !app.cancel.load() : !checked.empty() && !app.scanning);
@@ -196,9 +227,9 @@ void startScan(std::vector<fs::path> paths, bool append) {
         for (const auto& p : paths) {
             try {
                 for (auto& seq : findSequences(p)) {
-                    Row row{std::move(seq), {}, 0};
-                    const auto header = readHeader(row.sequence.frames[0].path);
-                    row.size = header ? describe(*header) : "?";
+                    Row row{std::move(seq), {}, 0, {}};
+                    row.header = readHeader(row.sequence.frames[0].path);
+                    row.size = row.header ? describe(*row.header) : "?";
                     row.missing = row.sequence.missingNumbers().size();
                     scan->rows.push_back(std::move(row));
                 }
@@ -408,6 +439,7 @@ void startExport() {
     Options options;
     options.format = f;
     options.fps = selectedFps();
+    options.crop = app.crop;
     options.background = {GetRValue(app.background), GetGValue(app.background), GetBValue(app.background)};
 
     app.running = true;
@@ -519,6 +551,28 @@ void chooseBackground() {
     }
 }
 
+void editCrop() {
+    const Row* row = cropRow();
+    if (!row || app.running) return;
+    CropRequest request;
+    request.sequence = row->sequence;
+    request.width = int(row->header->width);
+    request.height = int(row->header->height);
+    request.crop = app.crop;
+    request.format = selectedFormat();
+    request.isBatch = checkedRows().size() > 1;
+    // The list may change while the window is open (folders sent from Explorer): updateControls checks the fit again.
+    if (showCropWindow(app.instance, app.hwnd, request)) app.crop = request.crop;
+    updateControls();
+}
+
+void removeCrop() {
+    app.crop.reset();
+    updateControls();
+    // The button just greyed out: keep the keyboard focus on a usable control.
+    SendMessageW(app.hwnd, WM_NEXTDLGCTL, WPARAM(item(IDC_CROP_EDIT)), TRUE);
+}
+
 void drawSwatch(const DRAWITEMSTRUCT& d) {
     const bool enabled = !(d.itemState & ODS_DISABLED);
     FillRect(d.hDC, &d.rcItem, GetSysColorBrush(COLOR_BTNFACE));
@@ -594,6 +648,8 @@ INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case IDC_CHOOSE: chooseFolders(); return TRUE;
         case IDC_BG_SWATCH:
         case IDC_BG_CHOOSE: chooseBackground(); return TRUE;
+        case IDC_CROP_EDIT: editCrop(); return TRUE;
+        case IDC_CROP_REMOVE: removeCrop(); return TRUE;
         case IDC_REVEAL: revealOutputs(); return TRUE;
         case IDC_FORMAT:
             if (HIWORD(wParam) == CBN_SELCHANGE) updateControls();
@@ -719,7 +775,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     if (another && forwardToRunningInstance(paths, true)) return 0;
 
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_BAR_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     app.instance = instance;
 
