@@ -142,7 +142,7 @@ const char* formatId(Format f) {
 
 std::optional<Format> parseFormat(const std::string& s) {
     const std::string l = lowered(s);
-    for (Format f : {Format::png, Format::mp4, Format::webm, Format::dxv})
+    for (Format f : kFormats)
         if (l == formatId(f)) return f;
     return std::nullopt;
 }

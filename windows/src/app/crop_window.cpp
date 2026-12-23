@@ -57,10 +57,14 @@ const struct { int id; Anchor anchor; } kLayout[] = {
     {IDC_H, bottomLeft},        {IDC_FRAME_SIZE, bottomRight}, {IDC_NOTE, bottomWide},        {IDC_WHOLE, bottomLeft},
     {IDOK, bottomRight},        {IDCANCEL, bottomRight}};
 
+size_t indexOf(int id) {
+    return size_t(std::find_if(std::begin(kLayout), std::end(kLayout), [id](const auto& c) { return c.id == id; }) - std::begin(kLayout));
+}
+
 class CropWindow {
 public:
     CropWindow(HINSTANCE instance, CropRequest& request)
-        : instance_(instance), request_(request), whole_{0, 0, request.width, request.height},
+        : instance_(instance), request_(request), whole_{0, 0, int(request.header.width), int(request.header.height)},
           draft_(request.crop.value_or(whole_)) {}
 
     bool run(HWND owner) {
@@ -85,7 +89,7 @@ private:
     bool loading_ = false;
     size_t wanted_ = 0;
     Preview preview_;
-    vbn::Image picture_;  // preview_.picture at the size shown
+    std::vector<uint32_t> composed_;  // preview_.picture as shown; empty when it must be redrawn
     std::vector<uint32_t> pixels_;
 
     // Mouse.
@@ -152,7 +156,7 @@ private:
         wanted_ = size_t(frames) / 2;
         SendMessageW(item(IDC_FRAME), TBM_SETPOS, TRUE, LPARAM(wanted_));
         for (int id : {IDC_X, IDC_Y, IDC_W, IDC_H}) SendMessageW(item(id), EM_SETLIMITTEXT, 6, 0);
-        setText(IDC_FRAME_SIZE, "Frame: " + std::to_string(request_.width) + "\xC3\x97" + std::to_string(request_.height));
+        setText(IDC_FRAME_SIZE, "Frame: " + sizeText(request_.header.width, request_.header.height));
 
         placeWindow();
         draftChanged();
@@ -169,7 +173,7 @@ private:
         const int margin = scaled(40), workWidth = work.right - work.left, workHeight = work.bottom - work.top;
         const int width = std::max<int>(minimum_.cx, std::min(scaled(1240), workWidth - 2 * margin));
         const RECT preview = previewRect({templateClient_.cx + width - minimum_.cx, templateClient_.cy});
-        const int wantedHeight = int(std::lround(double(preview.right - preview.left) * request_.height / request_.width));
+        const int wantedHeight = int(std::lround(double(preview.right - preview.left) * whole_.height / whole_.width));
         const int height = std::max<int>(minimum_.cy, std::min<int>(minimum_.cy + wantedHeight - (preview.bottom - preview.top),
                                                                    workHeight - 2 * margin));
         RECT over = work;
@@ -193,10 +197,10 @@ private:
         if (a != topWide) r.bottom += dy;
         if (a != topWide && a != fill) r.top += dy;
         // Without the frame slider the preview takes its row.
-        if (a == fill && !hasSlider()) r.bottom += fromTemplate(templateRects_[5].top - templateRects_[2].top);
+        if (a == fill && !hasSlider()) r.bottom += fromTemplate(templateRects_[indexOf(IDC_X_LABEL)].top - templateRects_[indexOf(IDC_FRAME_LABEL)].top);
         return r;
     }
-    RECT previewRect(SIZE client) const { return place(1, client); }
+    RECT previewRect(SIZE client) const { return place(indexOf(IDC_PREVIEW), client); }
 
     void layout() {
         RECT client;
@@ -208,6 +212,7 @@ private:
                                    std::max<int>(0, r.bottom - r.top), SWP_NOZORDER | SWP_NOACTIVATE);
         }
         if (batch) EndDeferWindowPos(batch);
+        composed_.clear();
         // Static texts don't repaint what they uncover.
         InvalidateRect(hwnd_, nullptr, TRUE);
         InvalidateRect(view_, nullptr, FALSE);
@@ -299,16 +304,16 @@ private:
         const int v = int(GetDlgItemInt(hwnd_, id, &valid, FALSE));
         if (!valid) return;
         const Crop from = beforeTyping_.value_or(draft_);
-        select(id == IDC_X   ? withX(from, v, request_.width)
-               : id == IDC_Y ? withY(from, v, request_.height)
-               : id == IDC_W ? withWidth(from, v, request_.width)
-                             : withHeight(from, v, request_.height));
+        select(id == IDC_X   ? withX(from, v, whole_.width)
+               : id == IDC_Y ? withY(from, v, whole_.height)
+               : id == IDC_W ? withWidth(from, v, whole_.width)
+                             : withHeight(from, v, whole_.height));
     }
 
     void showNote() {
         std::string note;
         if (!preview_.problem.empty()) note = preview_.problem;
-        else if (request_.format == Format::dxv && !draft_.isOnBlockGrid(request_.height))
+        else if (request_.format == Format::dxv && request_.header.dxt5 && !draft_.keepsBlocks(request_.header))
             note = "Off the 4-pixel grid: Resolume frames are re-encoded, with a small quality loss. Dragging snaps to the grid.";
         else if (request_.isBatch) note = "The same region is exported from every sequence.";
         setText(IDC_NOTE, note);
@@ -333,7 +338,7 @@ private:
     void onLoaded(std::unique_ptr<Preview> p) {
         loading_ = false;
         preview_ = std::move(*p);
-        picture_ = {};
+        composed_.clear();
         hovered_.reset();
         showNote();
         InvalidateRect(view_, nullptr, FALSE);
@@ -365,16 +370,15 @@ private:
     CropView cropView() const {
         RECT r;
         GetClientRect(view_, &r);
-        return CropView(request_.width, request_.height, r.right, r.bottom);
+        return CropView(whole_.width, whole_.height, r.right, r.bottom);
     }
 
     void paint() {
         PAINTSTRUCT ps;
         HDC dc = BeginPaint(view_, &ps);
         const CropView v = cropView();
-        if (preview_.picture.width && (int(picture_.width) != v.width || int(picture_.height) != v.height))
-            picture_ = resample(preview_.picture, v.width, v.height, false);
-        v.draw(pixels_, picture_, draft_, hovered_, dpi() / 96.0, rgb(GetSysColor(COLOR_BTNFACE)), rgb(GetSysColor(COLOR_HIGHLIGHT)));
+        if (composed_.size() != size_t(v.width) * v.height) composed_ = v.compose(preview_.picture, dpi() / 96.0);
+        v.draw(pixels_, composed_, draft_, hovered_, dpi() / 96.0, rgb(GetSysColor(COLOR_BTNFACE)), rgb(GetSysColor(COLOR_HIGHLIGHT)));
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof info.bmiHeader;
         info.bmiHeader.biWidth = v.viewWidth;

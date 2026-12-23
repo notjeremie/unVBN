@@ -165,6 +165,9 @@ void encodeAlpha(const uint8_t* px, uint8_t* d) {
 
 // MARK: BC3 pieces
 
+/// The usual fully opaque alpha block: every index 0, endpoint 0 = 255.
+bool isSolid(const uint8_t* s) { return s[0] == 255 && !(s[2] | s[3] | s[4] | s[5] | s[6] | s[7]); }
+
 void decodeAlpha(const uint8_t* s, uint8_t* out) {
     const int a = s[0], b = s[1];
     uint64_t bits = readU64(s) >> 16;
@@ -197,20 +200,15 @@ void copyColour(const uint8_t* s, uint8_t* d) {
 void copyBlocks(const vbn::Payload& frame, const Crop& crop, bool alpha, int cols, int rows, int stride, Bytes& tex) {
     const size_t blocksPerRow = (size_t(frame.header.width) + 3) / 4;
     const int topRow = (int(frame.header.height) - crop.y) / 4 - 1;  // stored bottom-up
+    const uint8_t* pixels = frame.pixels();
     uint8_t a[16], px[64];
     for (int y = 0; y < rows; ++y)
         for (int x = 0; x < cols; ++x) {
-            const uint8_t* s = &frame.pixels[(size_t(topRow - y) * blocksPerRow + size_t(crop.x / 4 + x)) * 16];
+            const uint8_t* s = pixels + (size_t(topRow - y) * blocksPerRow + size_t(crop.x / 4 + x)) * 16;
             uint8_t* d = &tex[(size_t(y) * stride + x) * (alpha ? 16 : 8)];
-            // The usual fully opaque alpha block: every index 0, endpoint 0 = 255.
-            const bool solid = s[0] == 255 && !(s[2] | s[3] | s[4] | s[5] | s[6] | s[7]);
-            if (!solid) decodeAlpha(s, a);
+            const bool solid = isSolid(s);
+            if (alpha && !solid) decodeAlpha(s, a);
             if (!alpha) {
-                // Pixels outside the region (right and bottom of the last blocks) don't count.
-                if (!solid)
-                    for (int r = 0; r < std::min(4, crop.height - y * 4); ++r)
-                        for (int c = 0; c < std::min(4, crop.width - x * 4); ++c)
-                            if (a[(3 - r) * 4 + c] != 255) throw NeedsAlpha{};
                 copyColour(s + 8, d);
             } else if (solid || std::all_of(a, a + 16, [](uint8_t v) { return v == 255; })) {
                 d[0] = d[1] = 255;
@@ -236,7 +234,6 @@ void encodeBlocks(const vbn::Image& image, bool alpha, int cols, int rows, int s
             for (int i = 0; i < 16; ++i) {
                 const int sx = std::min(x * 4 + i % 4, w - 1), sy = std::min(y * 4 + i / 4, h - 1);
                 const uint8_t* s = &image.bgra[(size_t(sy) * w + sx) * 4];
-                if (!alpha && s[3] != 255) throw NeedsAlpha{};
                 for (int c = 0; c < 3; ++c) px[i * 4 + c] = premultiply(s[2 - c], s[3]);
                 px[i * 4 + 3] = s[3];
             }
@@ -381,10 +378,10 @@ Bytes texture(const vbn::Payload& frame, const Crop& crop, bool alpha) {
     const int tw = padded(crop.width) / 4, th = padded(crop.height) / 4;
     const size_t size = alpha ? 16 : 8, row = size_t(tw) * size;
     Bytes tex(row * size_t(th), 0);
-    if (frame.header.dxt5 && crop.isOnBlockGrid(int(frame.header.height))) {
+    if (crop.keepsBlocks(frame.header)) {
         copyBlocks(frame, crop, alpha, cols, rows, tw, tex);
     } else {
-        encodeBlocks(cropImage(vbn::decode(frame), crop), alpha, cols, rows, tw, tex);
+        encodeBlocks(decode(frame, crop), alpha, cols, rows, tw, tex);
     }
     for (int y = 0; y < rows; ++y)
         for (int x = cols; x < tw; ++x) std::memcpy(&tex[size_t(y) * row + size_t(x) * size], &tex[size_t(y) * row + size_t(cols - 1) * size], size);
@@ -393,22 +390,40 @@ Bytes texture(const vbn::Payload& frame, const Crop& crop, bool alpha) {
 }
 
 bool isOpaque(const vbn::Payload& frame, const Crop& crop) {
-    try {
-        texture(frame, crop, false);
+    const uint8_t* pixels = frame.pixels();
+    const int width = int(frame.header.width), x0 = crop.x, x1 = crop.x + crop.width;
+    const int y1 = int(frame.header.height) - crop.y, y0 = y1 - crop.height;  // stored bottom-up
+    if (!frame.header.dxt5) {
+        for (int y = y0; y < y1; ++y)
+            for (int x = x0; x < x1; ++x)
+                if (pixels[(size_t(y) * width + x) * 4 + 3] != 255) return false;
         return true;
-    } catch (const NeedsAlpha&) {
-        return false;
     }
+    const int blocksPerRow = (width + 3) / 4;
+    uint8_t a[16];
+    for (int by = y0 / 4; by < (y1 + 3) / 4; ++by)
+        for (int bx = x0 / 4; bx < (x1 + 3) / 4; ++bx) {
+            const uint8_t* s = pixels + (size_t(by) * blocksPerRow + bx) * 16;
+            if (isSolid(s)) continue;
+            decodeAlpha(s, a);
+            for (int i = 0; i < 16; ++i) {
+                const int x = bx * 4 + i % 4, y = by * 4 + i / 4;
+                if (a[i] != 255 && x >= x0 && x < x1 && y >= y0 && y < y1) return false;
+            }
+        }
+    return true;
 }
 
 Bytes packet(const vbn::Payload& frame, const Crop& crop, bool alpha) {
+    if (!alpha && !isOpaque(frame, crop)) throw NeedsAlpha{};
     const Bytes tex = texture(frame, crop, alpha);
-    Bytes body = alpha ? packDXT5(tex) : packDXT1(tex);
-    const bool raw = body.size() >= tex.size();
-    if (raw) body = tex;
+    const Bytes packed = alpha ? packDXT5(tex) : packDXT1(tex);
+    const bool raw = packed.size() >= tex.size();
+    const Bytes& body = raw ? tex : packed;
     // Little-endian 'DXT5' / 'DXT1', version 3.0, stored flag, size.
-    Bytes out{uint8_t(alpha ? '5' : '1'), 'T', 'X', 'D', 4, 0, uint8_t(raw ? 1 : 0), 0};
+    Bytes out;
     out.reserve(12 + body.size());
+    out.assign({uint8_t(alpha ? '5' : '1'), 'T', 'X', 'D', 4, 0, uint8_t(raw ? 1 : 0), 0});
     for (int i = 0; i < 4; ++i) out.push_back(uint8_t(body.size() >> (8 * i)));
     out.insert(out.end(), body.begin(), body.end());
     return out;

@@ -7,6 +7,7 @@
 #include <exception>
 #include <fstream>
 #include <future>
+#include <set>
 #include <thread>
 
 #include "dxv.h"
@@ -130,7 +131,7 @@ vbn::Payload loadFrame(const Frame& frame) {
         throw Error(Error::Kind::decodeFailed, "Could not read " + name + ": read error");
     vbn::Payload payload;
     std::string error;
-    if (!vbn::readPayload(data.data(), data.size(), payload, error))
+    if (!vbn::readPayload(std::move(data), payload, error))
         throw Error(Error::Kind::decodeFailed, "Could not read " + name + ": " + error);
     return payload;
 }
@@ -143,22 +144,23 @@ void exportSequence(const Sequence& sequence, const Options& options, const fs::
     const std::function<bool()> isCancelled = [&] { return cancelled && cancelled(); };
 
     const auto start = Clock::now();
-    const vbn::Payload first = loadFrame(frames[0]);
-    const uint32_t width = first.header.width, height = first.header.height;
+    using Loaded = std::shared_ptr<const vbn::Payload>;
+    const Loaded first = std::make_shared<vbn::Payload>(loadFrame(frames[0]));
+    const uint32_t width = first->header.width, height = first->header.height;
     const Crop crop = options.crop.value_or(Crop{0, 0, int(width), int(height)});
     if (!crop.fits(int(width), int(height)))
         throw Error(Error::Kind::cropOutside,
                     "The crop (" + cropLabel(crop) + ") does not fit: the frames are " + sizeText(width, height) + ".");
 
     // Loads frame `i` and checks its size. Called from several threads.
-    auto load = [&](size_t i) {
+    auto load = [&](size_t i) -> Loaded {
         if (i == 0) return first;
         vbn::Payload frame = loadFrame(frames[i]);
         if (frame.header.width != width || frame.header.height != height)
             throw Error(Error::Kind::sizeMismatch,
                         utf8(frames[i].path.filename()) + " is " + sizeText(frame.header.width, frame.header.height) +
                             ", but the sequence is " + sizeText(width, height) + ". All frames must have the same size.");
-        return frame;
+        return std::make_shared<vbn::Payload>(std::move(frame));
     };
 
     // Frames in work at once: one per core, within about 1 GB of decoded pixels (a 16384x2160 frame is 141 MB).
@@ -182,47 +184,52 @@ void exportSequence(const Sequence& sequence, const Options& options, const fs::
         progress(p);
     };
 
+    // Writes every frame to `target` (a sink or movie writer): `produce` runs on several threads, `append` in
+    // frame order. `T`: what passes from one to the other.
+    auto write = [&](auto type, auto& target, size_t batch, bool ahead, auto produce, auto append) {
+        using T = decltype(type);
+        try {
+            inOrder<T>(frames.size(), batch, ahead, isCancelled, produce, [&](size_t i, T result) {
+                append(i, result);
+                report(i);
+            });
+            target.finish();
+        } catch (...) {
+            target.abort();
+            throw;
+        }
+    };
+
     if (options.format == Format::dxv) {
         // Opaque sequences become DXT1, half the size of DXT5. Three frames are checked first; when a later one
         // turns out to be transparent after all, the export starts over with alpha.
-        bool alpha = false;
-        for (size_t i : {size_t(0), frames.size() / 2, frames.size() - 1}) alpha = alpha || !dxv::isOpaque(load(i), crop);
-        for (;; alpha = true) {
+        const std::set<size_t> probes{0, frames.size() / 2, frames.size() - 1};
+        const bool opaque = std::all_of(probes.begin(), probes.end(), [&](size_t i) { return dxv::isOpaque(*load(i), crop); });
+        auto writeDXV = [&](bool alpha) {
             dxv::MovieWriter writer(output, options.fps, crop.width, crop.height, alpha);
-            try {
-                inOrder<dxv::Bytes>(frames.size(), batchSize(1), false, isCancelled,
-                                    [&](size_t i) { return dxv::packet(load(i), crop, alpha); },
-                                    [&](size_t i, dxv::Bytes packet) { writer.append(packet); report(i); });
-                writer.finish();
-                return;
-            } catch (const dxv::NeedsAlpha&) {
-                writer.abort();
-            } catch (...) {
-                writer.abort();
-                throw;
-            }
+            write(dxv::Bytes{}, writer, batchSize(1), false, [&](size_t i) { return dxv::packet(*load(i), crop, alpha); },
+                  [&](size_t, const dxv::Bytes& packet) { writer.append(packet); });
+        };
+        try {
+            writeDXV(!opaque);
+        } catch (const dxv::NeedsAlpha&) {
+            writeDXV(true);
         }
+        return;
     }
 
-    std::unique_ptr<FrameSink> sink = sinkFactory(options, output, uint32_t(crop.width), uint32_t(crop.height));
+    const std::unique_ptr<FrameSink> sink = sinkFactory(options, output, uint32_t(crop.width), uint32_t(crop.height));
     const bool concurrent = sink->acceptsConcurrentFrames();
-    try {
-        inOrder<vbn::Image>(frames.size(), batchSize(concurrent ? 1 : 2), !concurrent, isCancelled,
-                            [&](size_t i) {
-                                vbn::Image image = cropImage(vbn::decode(load(i)), crop);
-                                if (!concurrent) return image;
-                                sink->append(image, frames[i]);
-                                return vbn::Image{};
-                            },
-                            [&](size_t i, vbn::Image image) {
-                                if (!concurrent) sink->append(image, frames[i]);
-                                report(i);
-                            });
-        sink->finish();
-    } catch (...) {
-        sink->abort();
-        throw;
-    }
+    write(vbn::Image{}, *sink, batchSize(concurrent ? 1 : 2), !concurrent,
+          [&](size_t i) {
+              vbn::Image image = decode(*load(i), crop);
+              if (!concurrent) return image;
+              sink->append(image, frames[i]);
+              return vbn::Image{};
+          },
+          [&](size_t i, const vbn::Image& image) {
+              if (!concurrent) sink->append(image, frames[i]);
+          });
 }
 
 BatchResult runBatch(const std::vector<Job>& jobs, const Options& options,

@@ -2,14 +2,17 @@ import simd
 
 /// Encodes 4×4 RGBA pixels as DXT blocks, for frames whose blocks can't be copied.
 enum BlockEncoder {
-    /// The four colours of a block with these RGB565 endpoints, rounded as `BC3.decode` does.
-    static func palette(_ c0: UInt16, _ c1: UInt16) -> [SIMD3<Int32>] {
+    typealias Palette = (SIMD3<Int32>, SIMD3<Int32>, SIMD3<Int32>, SIMD3<Int32>)
+
+    /// The four colours of a block with these RGB565 endpoints. Expands them by repeating bits, as GPUs do;
+    /// `BC3.decode` rounds differently.
+    static func palette(_ c0: UInt16, _ c1: UInt16) -> Palette {
         func expand(_ c: UInt16) -> SIMD3<Int32> {
             let r = Int32(c >> 11), g = Int32(c >> 5 & 63), b = Int32(c & 31)
             return SIMD3(r << 3 | r >> 2, g << 2 | g >> 4, b << 3 | b >> 2)
         }
         let a = expand(c0), b = expand(c1)
-        return [a, b, (a &+ a &+ b) / 3, (a &+ b &+ b) / 3]
+        return (a, b, (a &+ a &+ b) / 3, (a &+ b &+ b) / 3)
     }
 
     /// Eight alpha levels between the block's extremes.
@@ -30,17 +33,17 @@ enum BlockEncoder {
 
     /// Colours only (px alpha is ignored). Endpoint 0 ≥ endpoint 1, so DXT1 and DXT5 read the block alike.
     static func colour(_ px: UnsafePointer<UInt8>, _ d: UnsafeMutablePointer<UInt8>) {
-        var p = [SIMD3<Float>](repeating: .zero, count: 16)
-        var solid = true
-        for i in 0 ..< 16 {
-            p[i] = SIMD3(Float(px[i * 4]), Float(px[i * 4 + 1]), Float(px[i * 4 + 2]))
-            if p[i] != p[0] { solid = false }
-        }
-        if solid {
+        if (1 ..< 16).allSatisfy({ px[$0 * 4] == px[0] && px[$0 * 4 + 1] == px[1] && px[$0 * 4 + 2] == px[2] }) {
             let (r0, r1) = solid5[Int(px[0])], (g0, g1) = solid6[Int(px[1])], (b0, b1) = solid5[Int(px[2])]
             return write(r0 << 11 | g0 << 5 | b0, r1 << 11 | g1 << 5 | b1, 0xAAAA_AAAA, d)
         }
+        withUnsafeTemporaryAllocation(of: SIMD3<Float>.self, capacity: 16) { p in
+            for i in 0 ..< 16 { p.initializeElement(at: i, to: SIMD3(Float(px[i * 4]), Float(px[i * 4 + 1]), Float(px[i * 4 + 2]))) }
+            encode(UnsafeBufferPointer(p), d)
+        }
+    }
 
+    private static func encode(_ p: UnsafeBufferPointer<SIMD3<Float>>, _ d: UnsafeMutablePointer<UInt8>) {
         // Endpoints: the extremes along the principal axis, then one least-squares refinement.
         let mean = p.reduce(.zero, +) / 16
         var cov = simd_float3x3(0)
@@ -57,7 +60,7 @@ enum BlockEncoder {
         var best = fit(p, quantize(mean + axis * hi), quantize(mean + axis * lo))
 
         // Solve for the endpoints that best explain the chosen indices.
-        let weights: [Float] = [1, 0, 2 / 3, 1 / 3]
+        let weights = SIMD4<Float>(1, 0, 2 / 3, 1 / 3)
         var aa: Float = 0, ab: Float = 0, bb: Float = 0, ax = SIMD3<Float>.zero, bx = SIMD3<Float>.zero
         for i in 0 ..< 16 {
             let a = weights[Int(best.indices >> UInt32(2 * i) & 3)], b = 1 - a
@@ -77,8 +80,8 @@ enum BlockEncoder {
         return UInt16(c.x + 0.5) << 11 | UInt16(c.y + 0.5) << 5 | UInt16(c.z + 0.5)
     }
 
-    private static func fit(_ p: [SIMD3<Float>], _ c0: UInt16, _ c1: UInt16) -> (c0: UInt16, c1: UInt16, indices: UInt32, error: Float) {
-        let colours = palette(c0, c1).map { SIMD3<Float>($0) }
+    private static func fit(_ p: UnsafeBufferPointer<SIMD3<Float>>, _ c0: UInt16, _ c1: UInt16) -> (c0: UInt16, c1: UInt16, indices: UInt32, error: Float) {
+        let c = palette(c0, c1), colours = simd_float4x3(SIMD3(c.0), SIMD3(c.1), SIMD3(c.2), SIMD3(c.3))
         var indices: UInt32 = 0, error: Float = 0
         for i in 0 ..< 16 {
             var best = Float.infinity, index: UInt32 = 0
@@ -92,7 +95,9 @@ enum BlockEncoder {
         return (c0, c1, indices, error)
     }
 
-    private static func write(_ c0: UInt16, _ c1: UInt16, _ indices: UInt32, _ d: UnsafeMutablePointer<UInt8>) {
+    /// Stores a colour block with endpoint 0 ≥ endpoint 1: DXT1 reads a block as four colours only when it is
+    /// greater. Swapping the endpoints renumbers the indices; the colours stay the same.
+    @inline(__always) static func write(_ c0: UInt16, _ c1: UInt16, _ indices: UInt32, _ d: UnsafeMutablePointer<UInt8>) {
         let (a, b, ix) = c0 > c1 ? (c0, c1, indices) : c0 < c1 ? (c1, c0, indices ^ 0x5555_5555) : (c0, c1, 0)
         d[0] = UInt8(a & 255); d[1] = UInt8(a >> 8); d[2] = UInt8(b & 255); d[3] = UInt8(b >> 8)
         for i in 0 ..< 4 { d[4 + i] = UInt8(truncatingIfNeeded: ix >> UInt32(8 * i)) }

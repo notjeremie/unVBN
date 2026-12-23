@@ -1,7 +1,7 @@
 import Foundation
 
 /// Writes DXV packets into a QuickTime movie with one video track.
-final class DXVMovieWriter {
+final class DXVMovieWriter: ExportTarget {
     private let output: URL
     private let file: FileHandle
     private let width: Int, height: Int, alpha: Bool
@@ -25,7 +25,8 @@ final class DXVMovieWriter {
 
     func append(_ packet: [UInt8]) throws {
         offsets.append(position); sizes.append(packet.count)
-        try write(Data(packet))
+        try packet.withUnsafeBytes { try file.write(contentsOf: $0) }
+        position += packet.count
     }
 
     func finish() throws {
@@ -56,37 +57,37 @@ final class DXVMovieWriter {
             $0.u32(0x48_0000); $0.u32(0x48_0000); $0.u32(0); $0.u16(1)   // 72 dpi, one frame per sample
             $0.pascal("Resolume DXV 3", field: 32)
             $0.u16(self.alpha ? 32 : 24); $0.u16(0xFFFF)             // depth, no colour table
-            $0.atom(Atom("pasp") { $0.u32(1); $0.u32(1) })
+            $0.atom("pasp") { $0.u32(1); $0.u32(1) }
         }
         let samples = Atom("stbl") {
-            $0.atom(Atom("stsd") { $0.u32(0); $0.u32(1); $0.atom(description) })
-            $0.atom(Atom("stts") { $0.u32(0); $0.u32(1); $0.u32(count); $0.u32(1000) })
-            $0.atom(Atom("stsc") { $0.u32(0); $0.u32(1); $0.u32(1); $0.u32(1); $0.u32(1) })
-            $0.atom(Atom("stsz") { for v in [0, 0, count] + self.sizes { $0.u32(v) } })
-            $0.atom(Atom("co64") { $0.u32(0); $0.u32(count); for v in self.offsets { $0.u64(v) } })
+            $0.atom("stsd") { $0.u32(0); $0.u32(1); $0.atom(description) }
+            $0.atom("stts") { $0.u32(0); $0.u32(1); $0.u32(count); $0.u32(1000) }
+            $0.atom("stsc") { $0.u32(0); $0.u32(1); $0.u32(1); $0.u32(1); $0.u32(1) }
+            $0.atom("stsz") { for v in [0, 0, count] + self.sizes { $0.u32(v) } }
+            $0.atom("co64") { $0.u32(0); $0.u32(count); for v in self.offsets { $0.u64(v) } }
         }
         let media = Atom("minf") {
-            $0.atom(Atom("vmhd") { $0.u32(1); $0.zeros(8) })
+            $0.atom("vmhd") { $0.u32(1); $0.zeros(8) }
             $0.atom(handler("dhlr", "url ", "DataHandler"))
-            $0.atom(Atom("dinf") { $0.atom(Atom("dref") { $0.u32(0); $0.u32(1); $0.atom(Atom("url ") { $0.u32(1) }) }) })
+            $0.atom("dinf") { $0.atom("dref") { $0.u32(0); $0.u32(1); $0.atom("url ") { $0.u32(1) } } }
             $0.atom(samples)
         }
         return Atom("moov") {
-            $0.atom(Atom("mvhd") {
+            $0.atom("mvhd") {
                 $0.zeros(12); $0.u32(self.timescale); $0.u32(duration)
                 $0.u32(0x10000); $0.u16(0x100); $0.zeros(10); $0.identityMatrix(); $0.zeros(24); $0.u32(2)
-            })
-            $0.atom(Atom("trak") {
-                $0.atom(Atom("tkhd") {
+            }
+            $0.atom("trak") {
+                $0.atom("tkhd") {
                     $0.u32(3); $0.zeros(8); $0.u32(1); $0.zeros(4); $0.u32(duration); $0.zeros(16); $0.identityMatrix()
                     $0.u32(self.width << 16); $0.u32(self.height << 16)
-                })
-                $0.atom(Atom("mdia") {
-                    $0.atom(Atom("mdhd") { $0.zeros(12); $0.u32(self.timescale); $0.u32(duration); $0.u16(0x7FFF); $0.u16(0) })
+                }
+                $0.atom("mdia") {
+                    $0.atom("mdhd") { $0.zeros(12); $0.u32(self.timescale); $0.u32(duration); $0.u16(0x7FFF); $0.u16(0) }
                     $0.atom(handler("mhlr", "vide", "VideoHandler"))
                     $0.atom(media)
-                })
-            })
+                }
+            }
         }.data
     }
 }
@@ -111,6 +112,7 @@ private extension Data {
     mutating func text(_ s: String) { append(contentsOf: s.utf8) }
     mutating func zeros(_ n: Int) { append(Data(count: n)) }
     mutating func atom(_ a: Atom) { append(a.data) }
+    mutating func atom(_ type: String, _ build: (inout Data) -> Void) { atom(Atom(type, build)) }
     /// Length-prefixed string, padded to `field` bytes when given.
     mutating func pascal(_ s: String, field: Int = 0) {
         append(UInt8(s.utf8.count)); text(s)

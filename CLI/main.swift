@@ -75,7 +75,7 @@ while i < args.count {
     switch args[i] {
     case "-f", "--format":
         let v = value()
-        guard let f = ExportFormat(rawValue: v.lowercased()) else { fail("unknown format \(v) (png, mp4, webm, dxv)") }
+        guard let f = ExportFormat(rawValue: v.lowercased()) else { fail("unknown format \(v) (\(ExportFormat.allCases.map(\.rawValue).joined(separator: ", ")))") }
         options.format = f
     case "--fps":
         let v = value()

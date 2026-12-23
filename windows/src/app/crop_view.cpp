@@ -91,31 +91,41 @@ Crop CropView::drag(const Crop& from, int handle, int x0, int y0, int x, int y) 
     return spanning(pixels(x0 - left), pixels(y0 - top), pixels(x - left), pixels(y - top), frameWidth, frameHeight);
 }
 
-void CropView::draw(std::vector<uint32_t>& out, const vbn::Image& picture, const Crop& crop,
-                    const std::optional<Crop>& hovered, double unit, uint32_t surround, uint32_t accent) const {
-    out.assign(size_t(viewWidth) * viewHeight, surround);
-    const bool ready = int(picture.width) == width && int(picture.height) == height;
+std::vector<uint32_t> CropView::compose(const vbn::Image& picture, double unit) const {
+    std::vector<uint32_t> out(size_t(width) * height);
+    const vbn::Image scaled = picture.width ? resample(picture, width, height, false) : vbn::Image{};
+    const uint8_t* p = scaled.width ? scaled.bgra.data() : nullptr;
     const int square = std::max(1, int(std::lround(8 * unit)));
-    const Box r = box(crop);
-    const bool outline = hovered && *hovered != crop;
-    const Box o = outline ? box(*hovered) : Box{0, 0, 0, 0};
-    auto inside = [](const Box& b, int x, int y) { return x >= b.l && x < b.r && y >= b.t && y < b.b; };
-    for (int y = 0; y < height; ++y) {
-        uint32_t* line = &out[size_t(top + y) * viewWidth + left];
-        const uint8_t* p = ready ? &picture.bgra[size_t(y) * width * 4] : nullptr;
+    size_t i = 0;
+    for (int y = 0; y < height; ++y)
         for (int x = 0; x < width; ++x) {
-            // Checkerboard behind transparent pixels.
             const uint32_t under = (x / square + y / square) % 2 ? 82 : 102;
             uint32_t c[3] = {under, under, under};
             if (p) {
                 for (int k = 0; k < 3; ++k) c[k] = std::min(255u, p[k] + (under * (255u - p[3]) + 127) / 255);
                 p += 4;
             }
-            if (!inside(r, left + x, top + y))
-                for (uint32_t& v : c) v = v * 2 / 5;
-            line[x] = c[2] << 16 | c[1] << 8 | c[0];
-            if (outline && inside(o, left + x, top + y)) line[x] = blend(line[x], accent, 20);
+            out[i++] = c[2] << 16 | c[1] << 8 | c[0];
         }
+    return out;
+}
+
+void CropView::draw(std::vector<uint32_t>& out, const std::vector<uint32_t>& composed, const Crop& crop,
+                    const std::optional<Crop>& hovered, double unit, uint32_t surround, uint32_t accent) const {
+    out.assign(size_t(viewWidth) * viewHeight, surround);
+    const Box r = box(crop);
+    const bool outline = hovered && *hovered != crop;
+    const Box o = outline ? box(*hovered) : Box{0, 0, 0, 0};
+    for (int y = top; y < top + height; ++y) {
+        uint32_t* line = &out[size_t(y) * viewWidth];
+        std::copy_n(&composed[size_t(y - top) * width], width, line + left);
+        const bool inside = y >= r.t && y < r.b;
+        for (int x = left; x < left + width; ++x) {
+            if (inside && x == r.l) x = r.r;  // the region stays bright
+            if (x < left + width) line[x] = blend(line[x], 0, 60);
+        }
+        if (y >= o.t && y < o.b)
+            for (int x = o.l; x < o.r; ++x) line[x] = blend(line[x], accent, 20);
     }
 
     auto fill = [&](Box b, uint32_t colour) {

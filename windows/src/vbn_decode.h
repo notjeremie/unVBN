@@ -33,8 +33,12 @@ struct Image {
 /// A file's pixel data as stored (rows bottom-up, RGBA8 or DXT5 blocks), QuickLZ undone.
 struct Payload {
     Header header;
+    /// Holds the pixels from `offset` on: the file itself when it isn't compressed.
+    std::vector<uint8_t> bytes;
+    size_t offset = 0;
+
     /// At least `header.pixelDataSize()` bytes.
-    std::vector<uint8_t> pixels;
+    const uint8_t* pixels() const { return bytes.data() + offset; }
 };
 
 /// Parses and validates the 192-byte header. On failure returns false and sets `error`.
@@ -44,8 +48,10 @@ bool parseHeader(const uint8_t* data, size_t size, Header& header, std::string& 
 bool decode(const uint8_t* data, size_t size, Image& image, std::string& error);
 
 /// The same in two steps. `readPayload` never throws; the second `decode` throws only std::bad_alloc.
-bool readPayload(const uint8_t* data, size_t size, Payload& payload, std::string& error);
+bool readPayload(std::vector<uint8_t> file, Payload& payload, std::string& error);
 Image decode(const Payload& payload);
+/// Decodes only a region, in upright pixels. It must lie inside the frame.
+Image decode(const Payload& payload, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
 /// QuickLZ 1.5 level-3 block. Fails if the block declares more than `maxOutput` bytes. Throws std::runtime_error.
 std::vector<uint8_t> quicklzDecompress(const uint8_t* in, size_t size, size_t maxOutput);

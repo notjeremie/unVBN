@@ -18,11 +18,11 @@ namespace vbnx::dxv {
 
 using Bytes = std::vector<uint8_t>;
 
-/// Thrown by an opaque export that meets a transparent pixel.
+/// Thrown by `packet` without `alpha` when the region has a pixel that isn't opaque.
 struct NeedsAlpha {};
 
 /// The region as rows of DXT1 (8-byte) or DXT5 (16-byte) blocks, top row first, padded to multiples of 16
-/// pixels (Resolume shows nothing else) by repeating the last column and row.
+/// pixels (Resolume shows nothing else) by repeating the last column and row. Without `alpha` the region must be opaque.
 Bytes texture(const vbn::Payload& frame, const Crop& crop, bool alpha);
 /// True when every pixel of the region is fully opaque.
 bool isOpaque(const vbn::Payload& frame, const Crop& crop);

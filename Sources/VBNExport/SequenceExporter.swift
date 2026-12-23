@@ -79,63 +79,54 @@ public final class SequenceExporter {
             return frame
         }
 
-        if options.format == .dxv {
-            return try exportDXV(count: frames.count, crop: crop, load: load, report: report, isCancelled: isCancelled)
-        }
-
-        let sink: FrameSink
-        switch options.format {
-        case .png: sink = try PNGSink(directory: output)
-        case .mp4: sink = try MP4Sink(output: output, options: options, width: crop.width, height: crop.height)
-        case .webm: sink = try FFmpegSink(ffmpeg: ffmpeg!, output: output, options: options, width: crop.width, height: crop.height)
-        case .dxv: fatalError("handled above")
-        }
-        do {
-            try Self.inOrder(frames.count, isCancelled: isCancelled) { i -> VBNImage? in
-                let file = try load(i)
-                let image = try Self.reading(frames[i]) { try VBNImage(file) }
-                    .cropped(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
-                if sink.acceptsConcurrentFrames { try sink.append(image, frame: frames[i]); return nil }
-                return image
-            } consume: { i, image in
-                if let image { try sink.append(image, frame: frames[i]) }
-                report(i + 1)
-            }
-            try sink.finish()
-        } catch {
-            sink.abort()
-            throw error
-        }
-    }
-
-    /// Opaque sequences become DXT1, half the size of DXT5. Three frames are checked first; when a later one
-    /// turns out to be transparent after all, the export starts over with alpha.
-    private func exportDXV(count: Int, crop: CropRect, load: (Int) throws -> VBNPayload, report: (Int) -> Void,
-                           isCancelled: () -> Bool) throws {
-        let frames = sequence.frames
-        let opaque = try Set([0, count / 2, count - 1]).allSatisfy { i in
-            let file = try load(i)
-            return try Self.reading(frames[i]) { try DXV.isOpaque(file, crop: crop) }
-        }
-        for alpha in opaque ? [false, true] : [true] {
-            let writer = try DXVMovieWriter(output: output, fps: options.fps, width: crop.width, height: crop.height, alpha: alpha)
+        /// Writes every frame to `target`: `produce` runs on all cores, `append` in frame order.
+        func write<T>(to target: ExportTarget, produce: (Int) throws -> T, append: (Int, T) throws -> Void) throws {
             do {
-                try Self.inOrder(count, isCancelled: isCancelled) { i in
-                    let file = try load(i)
-                    return try Self.reading(frames[i]) { try DXV.packet(file, crop: crop, alpha: alpha) }
-                } consume: { i, packet in
-                    try writer.append(packet)
+                try Self.inOrder(frames.count, isCancelled: isCancelled, produce: produce) { i, result in
+                    try append(i, result)
                     report(i + 1)
                 }
-                return try writer.finish()
-            } catch is DXV.NeedsAlpha where !alpha {
-                writer.abort()
+                try target.finish()
             } catch {
-                writer.abort()
+                target.abort()
                 throw error
             }
         }
+        func write(to sink: FrameSink) throws {
+            try write(to: sink) { i -> VBNImage? in
+                let file = try load(i)
+                let image = try Self.reading(frames[i]) {
+                    try VBNImage(file, x: crop.x, y: crop.y, width: crop.width, height: crop.height)
+                }
+                if sink.acceptsConcurrentFrames { try sink.append(image, frame: frames[i]); return nil }
+                return image
+            } append: { i, image in
+                if let image { try sink.append(image, frame: frames[i]) }
+            }
+        }
+        func writeDXV(alpha: Bool) throws {
+            let writer = try DXVMovieWriter(output: output, fps: options.fps, width: crop.width, height: crop.height, alpha: alpha)
+            try write(to: writer) { i in
+                let file = try load(i)
+                guard let packet = try Self.reading(frames[i], { try DXV.packet(file, crop: crop, alpha: alpha) }) else { throw NeedsAlpha() }
+                return packet
+            } append: { try writer.append($1) }
+        }
+
+        switch options.format {
+        case .png: try write(to: PNGSink(directory: output))
+        case .mp4: try write(to: MP4Sink(output: output, options: options, width: crop.width, height: crop.height))
+        case .webm: try write(to: FFmpegSink(ffmpeg: ffmpeg!, output: output, options: options, width: crop.width, height: crop.height))
+        case .dxv:
+            // Opaque sequences become DXT1, half the size of DXT5. Three frames are checked first; when a later
+            // one turns out to be transparent after all, the export starts over with alpha.
+            let opaque = try Set([0, frames.count / 2, frames.count - 1]).allSatisfy { try DXV.isOpaque(load($0), crop: crop) }
+            do { try writeDXV(alpha: !opaque) } catch is NeedsAlpha { try writeDXV(alpha: true) }
+        }
     }
+
+    /// Thrown by an opaque DXV export that meets a transparent pixel.
+    private struct NeedsAlpha: Error {}
 
     /// Runs `produce` for every index, a batch at a time on all cores, and hands the results to `consume` in order.
     private static func inOrder<T>(_ count: Int, isCancelled: () -> Bool, produce: (Int) throws -> T,
@@ -163,20 +154,24 @@ public final class SequenceExporter {
     /// Names the frame in decoding errors.
     private static func reading<T>(_ frame: FrameSequence.Frame, _ body: () throws -> T) throws -> T {
         do { return try body() }
-        catch let error as DXV.NeedsAlpha { throw error }
         catch { throw ExportError.decodeFailed(frame: frame.url.lastPathComponent, message: error.localizedDescription) }
     }
 }
 
 // MARK: - Sinks
 
-private protocol FrameSink: AnyObject {
-    /// True when `append` may be called from several threads at once, in any order.
-    var acceptsConcurrentFrames: Bool { get }
-    func append(_ image: VBNImage, frame: FrameSequence.Frame) throws
+/// Where an export goes.
+protocol ExportTarget: AnyObject {
     func finish() throws
     /// Stops and removes partial output.
     func abort()
+}
+
+/// An encoder of decoded frames.
+private protocol FrameSink: ExportTarget {
+    /// True when `append` may be called from several threads at once, in any order.
+    var acceptsConcurrentFrames: Bool { get }
+    func append(_ image: VBNImage, frame: FrameSequence.Frame) throws
 }
 
 /// One PNG per frame, named after the source frame. Frames are encoded and written concurrently.

@@ -1,4 +1,5 @@
 import Foundation
+import VBNCore
 
 /// A region of the frame to export, in pixels from the top-left corner.
 public struct CropRect: Equatable {
@@ -31,6 +32,11 @@ public struct CropRect: Equatable {
     /// True when the region starts on the 4-pixel block grid of a DXT5 frame, whose blocks are stored from the
     /// bottom row up: DXV export can then keep the original blocks.
     public func isOnBlockGrid(frameHeight: Int) -> Bool { x % 4 == 0 && (frameHeight - y) % 4 == 0 }
+
+    /// True when a DXV export of this region copies the frame's blocks instead of re-encoding them.
+    public func keepsBlocks(of frame: VBNHeader) -> Bool {
+        frame.pixelFormat == .dxt5 && isOnBlockGrid(frameHeight: frame.height)
+    }
 
     // MARK: Editing. The result always fits a `w` × `h` frame.
 
@@ -68,13 +74,13 @@ public struct CropRect: Equatable {
         func snapY(_ v: Int) -> Int { Self.snapY(v, h) }
         var l = x, t = y, r = x + width, b = y + height
         if handle.contains(.move) {
-            l = min(snapX(x + dx), w - width); t = min(snapY(y + dy), h - height)
-            return CropRect(x: max(l, 0), y: max(t, 0), width: width, height: height)
+            return CropRect(x: min(snapX(x + dx), w - width), y: min(snapY(y + dy), h - height), width: width, height: height)
         }
-        if handle.contains(.left) { l = max(0, min(snapX(x + dx), r - min(Self.grid, r))) }
-        if handle.contains(.right) { r = min(w, max(snapX(r + dx), l + min(Self.grid, w - l))) }
-        if handle.contains(.top) { t = max(0, min(snapY(y + dy), b - min(Self.grid, b))) }
-        if handle.contains(.bottom) { b = min(h, max(snapY(b + dy), t + min(Self.grid, h - t))) }
+        // At least one grid step stays, or what the frame has room for.
+        if handle.contains(.left) { l = min(snapX(x + dx), max(0, r - Self.grid)) }
+        if handle.contains(.right) { r = max(snapX(r + dx), min(w, l + Self.grid)) }
+        if handle.contains(.top) { t = min(snapY(y + dy), max(0, b - Self.grid)) }
+        if handle.contains(.bottom) { b = max(snapY(b + dy), min(h, t + Self.grid)) }
         return CropRect(x: l, y: t, width: r - l, height: b - t)
     }
 

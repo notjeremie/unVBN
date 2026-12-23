@@ -20,7 +20,6 @@ struct CropView {
     double scale = 1;  // screen pixels per frame pixel
     int left = 0, top = 0, width = 1, height = 1;  // of the frame, in the view
 
-    CropView() = default;
     CropView(int frameWidth, int frameHeight, int viewWidth, int viewHeight);
 
     /// What a press at (x, y) grabs, within `reach` screen pixels; kNone outside the region.
@@ -30,10 +29,14 @@ struct CropView {
     /// The region after a drag that began at (x0, y0) on `from`, grabbing `handle`.
     Crop drag(const Crop& from, int handle, int x0, int y0, int x, int y) const;
 
-    /// Draws the view as opaque 0xRRGGBB pixels, top row first. `picture` is the frame at `width` x `height`
-    /// from `resample`, or empty. `unit`: screen pixels per 1/96 inch. Colours are 0xRRGGBB.
-    void draw(std::vector<uint32_t>& out, const vbn::Image& picture, const Crop& crop, const std::optional<Crop>& hovered,
-              double unit, uint32_t surround, uint32_t accent) const;
+    // Pixels are opaque 0xRRGGBB, top row first. `unit`: screen pixels per 1/96 inch.
+
+    /// The frame at `width` x `height` over a checkerboard: what stays the same while the mouse moves. `picture`
+    /// is premultiplied, of any size, or empty.
+    std::vector<uint32_t> compose(const vbn::Image& picture, double unit) const;
+    /// Draws the view: the `composed` frame, the region and the picture under the pointer.
+    void draw(std::vector<uint32_t>& out, const std::vector<uint32_t>& composed, const Crop& crop,
+              const std::optional<Crop>& hovered, double unit, uint32_t surround, uint32_t accent) const;
 
 private:
     struct Box { int l, t, r, b; };

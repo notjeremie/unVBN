@@ -33,7 +33,6 @@ constexpr UINT WM_APP_DONE = WM_APP + 3;     // lParam: BatchResult*, owned by t
 constexpr wchar_t kClass[] = L"unVBN.ExportWindow";
 constexpr ULONG_PTR kCopyDataPaths = 0x564E4250;  // 'VNBP': NUL-separated UTF-16 paths
 const double kFrameRates[] = {23.976, 24, 25, 29.97, 30, 50, 59.94, 60};
-const Format kFormats[] = {Format::png, Format::mp4, Format::webm, Format::dxv};
 constexpr int kDefaultFps = 5;     // 50 fps
 constexpr int kDefaultFormat = 2;  // WebM, as on the Mac
 
@@ -42,9 +41,8 @@ std::string narrow(const std::wstring& s) { return utf8(fs::path(s)); }
 
 struct Row {
     Sequence sequence;
-    std::string size;  // "1920×1080 DXT5", from the first frame's header
+    std::optional<vbn::Header> header;  // the first frame's; none when it can't be read
     size_t missing = 0;
-    std::optional<vbn::Header> header;
 };
 
 struct Scan {
@@ -123,6 +121,12 @@ const Row* cropRow() {
 
 bool cropFits(const Row& r) { return !app.crop || !r.header || app.crop->fits(int(r.header->width), int(r.header->height)); }
 
+/// The crop is kept from one sequence to the next while it fits. Call when the ticked sequences change.
+void dropCropIfItNoLongerFits() {
+    const Row* row = cropRow();
+    if (row && !cropFits(*row)) app.crop.reset();
+}
+
 // MARK: state -> controls
 
 void updateControls() {
@@ -136,16 +140,14 @@ void updateControls() {
     InvalidateRect(item(IDC_BG_SWATCH), nullptr, TRUE);
 
     const auto checked = checkedRows();
-    // The crop is kept from one sequence to the next while it fits.
     const Row* previewed = cropRow();
-    if (previewed && !cropFits(*previewed)) app.crop.reset();
     std::string crop;
     if (app.crop) {
         crop = cropLabel(*app.crop);
         const auto misfits = std::count_if(checked.begin(), checked.end(), [](size_t i) { return !cropFits(app.rows[i]); });
         if (misfits) crop += " (too large for " + std::to_string(misfits) + ": skipped)";
     } else if (previewed) {
-        crop = "Off (" + std::to_string(previewed->header->width) + "\xC3\x97" + std::to_string(previewed->header->height) + ")";
+        crop = "Off (" + sizeText(previewed->header->width, previewed->header->height) + ")";
     } else {
         crop = "Off";
     }
@@ -191,7 +193,7 @@ void fillList() {
     for (size_t i = 0; i < app.rows.size(); ++i) {
         const Row& r = app.rows[i];
         std::wstring name = wide(r.sequence.name), frames = std::to_wstring(r.sequence.frames.size()),
-                     size = wide(r.size), folder = r.sequence.directory.wstring();
+                     size = wide(r.header ? describe(*r.header) : "?"), folder = r.sequence.directory.wstring();
         if (r.missing) frames += L" (" + std::to_wstring(r.missing) + L" missing)";
         LVITEMW it{};
         it.mask = LVIF_TEXT;
@@ -204,6 +206,7 @@ void fillList() {
         ListView_SetCheckState(app.list, int(i), TRUE);
     }
     app.populating = false;
+    dropCropIfItNoLongerFits();
     updateControls();
     // Enter now exports (the focused button would otherwise win over the default one).
     if (!app.rows.empty()) SendMessageW(app.hwnd, WM_NEXTDLGCTL, WPARAM(item(IDOK)), TRUE);
@@ -227,11 +230,9 @@ void startScan(std::vector<fs::path> paths, bool append) {
         for (const auto& p : paths) {
             try {
                 for (auto& seq : findSequences(p)) {
-                    Row row{std::move(seq), {}, 0, {}};
-                    row.header = readHeader(row.sequence.frames[0].path);
-                    row.size = row.header ? describe(*row.header) : "?";
-                    row.missing = row.sequence.missingNumbers().size();
-                    scan->rows.push_back(std::move(row));
+                    const auto header = readHeader(seq.frames[0].path);
+                    const size_t missing = seq.missingNumbers().size();
+                    scan->rows.push_back({std::move(seq), header, missing});
                 }
             } catch (const std::exception& e) {
                 scan->problems.push_back(e.what());
@@ -556,13 +557,12 @@ void editCrop() {
     if (!row || app.running) return;
     CropRequest request;
     request.sequence = row->sequence;
-    request.width = int(row->header->width);
-    request.height = int(row->header->height);
+    request.header = *row->header;
     request.crop = app.crop;
     request.format = selectedFormat();
     request.isBatch = checkedRows().size() > 1;
-    // The list may change while the window is open (folders sent from Explorer): updateControls checks the fit again.
     if (showCropWindow(app.instance, app.hwnd, request)) app.crop = request.crop;
+    dropCropIfItNoLongerFits();  // the list may have changed meanwhile (folders sent from Explorer)
     updateControls();
 }
 
@@ -660,7 +660,10 @@ INT_PTR CALLBACK dialogProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         const auto* n = reinterpret_cast<const NMHDR*>(lParam);
         if (n->idFrom == IDC_LIST && n->code == LVN_ITEMCHANGED && !app.populating) {
             const auto* lv = reinterpret_cast<const NMLISTVIEW*>(lParam);
-            if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK)) updateControls();
+            if ((lv->uChanged & LVIF_STATE) && ((lv->uNewState ^ lv->uOldState) & LVIS_STATEIMAGEMASK)) {
+                dropCropIfItNoLongerFits();
+                updateControls();
+            }
         }
         break;
     }

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace vbnx {
 namespace {
@@ -40,13 +39,13 @@ Crop withHeight(Crop c, int v, int h) {
 
 Crop dragged(const Crop& c, int handle, int dx, int dy, int w, int h) {
     if (handle & kMove)
-        return {std::max(0, std::min(snapX(c.x + dx, w), w - c.width)), std::max(0, std::min(snapY(c.y + dy, h), h - c.height)),
-                c.width, c.height};
+        return {std::min(snapX(c.x + dx, w), w - c.width), std::min(snapY(c.y + dy, h), h - c.height), c.width, c.height};
     int l = c.x, t = c.y, r = c.x + c.width, b = c.y + c.height;
-    if (handle & kLeft) l = std::max(0, std::min(snapX(c.x + dx, w), r - std::min(kGrid, r)));
-    if (handle & kRight) r = std::min(w, std::max(snapX(r + dx, w), l + std::min(kGrid, w - l)));
-    if (handle & kTop) t = std::max(0, std::min(snapY(c.y + dy, h), b - std::min(kGrid, b)));
-    if (handle & kBottom) b = std::min(h, std::max(snapY(b + dy, h), t + std::min(kGrid, h - t)));
+    // At least one grid step stays, or what the frame has room for.
+    if (handle & kLeft) l = std::min(snapX(c.x + dx, w), std::max(0, r - kGrid));
+    if (handle & kRight) r = std::max(snapX(r + dx, w), std::min(w, l + kGrid));
+    if (handle & kTop) t = std::min(snapY(c.y + dy, h), std::max(0, b - kGrid));
+    if (handle & kBottom) b = std::max(snapY(b + dy, h), std::min(h, t + kGrid));
     return {l, t, r - l, b - t};
 }
 
@@ -77,18 +76,6 @@ std::optional<Crop> parseCrop(const std::string& s) {
 
 std::string cropLabel(const Crop& c) {
     return std::to_string(c.width) + "\xC3\x97" + std::to_string(c.height) + " at " + std::to_string(c.x) + ", " + std::to_string(c.y);
-}
-
-vbn::Image cropImage(vbn::Image image, const Crop& c) {
-    if (c.width == int(image.width) && c.height == int(image.height)) return image;
-    vbn::Image out;
-    out.width = uint32_t(c.width);
-    out.height = uint32_t(c.height);
-    const size_t row = size_t(c.width) * 4;
-    out.bgra.resize(row * size_t(c.height));
-    for (int y = 0; y < c.height; ++y)
-        std::memcpy(&out.bgra[size_t(y) * row], &image.bgra[(size_t(c.y + y) * image.width + size_t(c.x)) * 4], row);
-    return out;
 }
 
 std::vector<Crop> findRegions(const vbn::Image& image) {

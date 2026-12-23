@@ -141,7 +141,11 @@ int wmain(int argc, wchar_t** argv) {
         if (a == "-f" || a == "--format") {
             const std::string v = value();
             const auto f = parseFormat(v);
-            if (!f) fail("unknown format " + v + " (png, mp4, webm, dxv)");
+            if (!f) {
+                std::string known;
+                for (Format k : kFormats) known += (known.empty() ? "" : ", ") + std::string(formatId(k));
+                fail("unknown format " + v + " (" + known + ")");
+            }
             options.format = *f;
         } else if (a == "--fps") {
             const std::string v = value();

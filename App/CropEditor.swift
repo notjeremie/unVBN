@@ -8,18 +8,18 @@ import VBNExport
 enum CropWindow {
     private static var window: NSWindow?
 
-    static func show(sequence: FrameSequence, width: Int, height: Int, crop: CropRect?, format: ExportFormat, isBatch: Bool,
+    static func show(sequence: FrameSequence, header: VBNHeader, crop: CropRect?, format: ExportFormat, isBatch: Bool,
                      done: @escaping (CropRect?) -> Void) {
         close()
         let screen = NSScreen.main?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
         let contentWidth = min(1240, screen.width - 80)
-        let previewHeight = (contentWidth - 40) * CGFloat(height) / CGFloat(width)
+        let previewHeight = (contentWidth - 40) * CGFloat(header.height) / CGFloat(header.width)
         let size = CGSize(width: contentWidth, height: min(max(previewHeight, 120) + 190, screen.height - 80))
         let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                          styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         w.title = "Crop \u{2014} \(sequence.name)"
         w.isReleasedWhenClosed = false
-        w.contentView = NSHostingView(rootView: CropEditor(sequence: sequence, width: width, height: height, crop: crop,
+        w.contentView = NSHostingView(rootView: CropEditor(sequence: sequence, header: header, crop: crop,
                                                            format: format, isBatch: isBatch, done: done, close: close))
         w.setContentSize(size)
         w.center()
@@ -33,7 +33,8 @@ enum CropWindow {
 /// Picks the region to export: click a picture, drag on a preview frame, or type exact pixels.
 struct CropEditor: View {
     let sequence: FrameSequence
-    let width: Int, height: Int
+    /// Of the sequence's frames.
+    let header: VBNHeader
     let format: ExportFormat
     /// Several sequences share the crop.
     let isBatch: Bool
@@ -48,6 +49,8 @@ struct CropEditor: View {
     @State private var regions: [CropRect] = []
     @State private var hovered: CropRect?
     @State private var problem: String?
+    /// The latest preview being decoded.
+    @State private var decoding: Task<(CGImage, [CropRect]), Error>?
     /// The region and what was grabbed when the current drag began.
     @State private var drag: (from: CropRect, handle: CropRect.Handle?)?
 
@@ -58,16 +61,18 @@ struct CropEditor: View {
     private nonisolated static let maxPreview = CGSize(width: 3200, height: 1800)
     private static let grabDistance: CGFloat = 8
 
-    init(sequence: FrameSequence, width: Int, height: Int, crop: CropRect?, format: ExportFormat, isBatch: Bool,
+    init(sequence: FrameSequence, header: VBNHeader, crop: CropRect?, format: ExportFormat, isBatch: Bool,
          done: @escaping (CropRect?) -> Void, close: @escaping () -> Void) {
         self.close = close
-        self.sequence = sequence; self.width = width; self.height = height
+        self.sequence = sequence; self.header = header
         self.format = format; self.isBatch = isBatch; self.done = done
-        _draft = State(initialValue: crop ?? CropRect(x: 0, y: 0, width: width, height: height))
+        _draft = State(initialValue: crop ?? CropRect(x: 0, y: 0, width: header.width, height: header.height))
         // The middle frame: animations often start empty.
         _frame = State(initialValue: Double(sequence.frames.count / 2))
     }
 
+    private var width: Int { header.width }
+    private var height: Int { header.height }
     private var whole: CropRect { CropRect(x: 0, y: 0, width: width, height: height) }
 
     var body: some View {
@@ -114,7 +119,7 @@ struct CropEditor: View {
 
     private var note: String? {
         if let problem { return problem }
-        if format == .dxv, !draft.isOnBlockGrid(frameHeight: height) {
+        if format == .dxv, header.pixelFormat == .dxt5, !draft.keepsBlocks(of: header) {
             return "Off the 4-pixel grid: Resolume frames are re-encoded, with a small quality loss. Dragging snaps to the grid."
         }
         return isBatch ? "The same region is exported from every sequence." : nil
@@ -124,20 +129,7 @@ struct CropEditor: View {
 
     private var preview: some View {
         ZStack(alignment: .topLeading) {
-            Canvas { context, size in
-                // Checkerboard behind transparent pixels.
-                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.32)))
-                var squares = Path()
-                for y in stride(from: 0, to: size.height, by: 8) {
-                    for x in stride(from: Int(y / 8) % 2 == 0 ? 0 : 8, to: size.width, by: 16) {
-                        squares.addRect(CGRect(x: x, y: y, width: 8, height: 8))
-                    }
-                }
-                context.fill(squares, with: .color(Color(white: 0.4)))
-                if let image {
-                    context.draw(Image(decorative: image, scale: 1), in: CGRect(origin: .zero, size: size))
-                }
-            }
+            FramePicture(image: image).equatable()
             Canvas { context, size in
                 let r = viewRect(draft)
                 var outside = Path(CGRect(origin: .zero, size: size))
@@ -224,9 +216,13 @@ struct CropEditor: View {
     private func loadPreview(_ index: Int) async {
         // Let a moving slider settle: a video wall frame takes a while to decode.
         if image != nil { try? await Task.sleep(for: .milliseconds(60)) }
+        // One at a time: a wall frame takes hundreds of megabytes, and a detached task can't be cancelled.
+        _ = await decoding?.result
         guard !Task.isCancelled, sequence.frames.indices.contains(index) else { return }
         let url = sequence.frames[index].url
-        let result = await Task.detached(priority: .userInitiated) { Result { try Self.preview(url) } }.value
+        let task = Task.detached(priority: .userInitiated) { try Self.preview(url) }
+        decoding = task
+        let result = await task.result
         guard !Task.isCancelled else { return }
         switch result {
         case let .success((thumbnail, found)): image = thumbnail; regions = found; problem = nil
@@ -249,6 +245,27 @@ struct CropEditor: View {
         context.interpolationQuality = .high
         context.draw(full, in: CGRect(x: 0, y: 0, width: w, height: h))
         return context.makeImage() ?? full
+    }
+}
+
+/// The preview frame over a checkerboard. A view of its own, so moving the region doesn't redraw it.
+private struct FramePicture: View, Equatable {
+    let image: CGImage?
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.image === b.image }
+
+    var body: some View {
+        Canvas { context, size in
+            context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color(white: 0.32)))
+            var squares = Path()
+            for y in stride(from: 0, to: size.height, by: 8) {
+                for x in stride(from: Int(y / 8) % 2 == 0 ? 0 : 8, to: size.width, by: 16) {
+                    squares.addRect(CGRect(x: x, y: y, width: 8, height: 8))
+                }
+            }
+            context.fill(squares, with: .color(Color(white: 0.4)))
+            if let image { context.draw(Image(decorative: image, scale: 1), in: CGRect(origin: .zero, size: size)) }
+        }
     }
 }
 

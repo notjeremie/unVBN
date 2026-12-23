@@ -188,10 +188,24 @@ final class ExportTests: XCTestCase {
     }
 
     func testCroppedImageIsTheUprightRegion() throws {
-        let image = try VBNImage.decodeRGBA(data: gradientVBN()).cropped(x: 3, y: 2, width: 4, height: 5)
+        let image = try VBNImage(VBNPayload(data: gradientVBN()), x: 3, y: 2, width: 4, height: 5)
         XCTAssertEqual([image.width, image.height, image.rgba.count], [4, 5, 80])
         XCTAssertEqual(Array(image.rgba[0 ..< 4]), [30, 20, 0, 255])
         XCTAssertEqual(Array(image.rgba[76 ..< 80]), [60, 60, 0, 255])
+    }
+
+    /// Decoding a region of a DXT5 frame gives the same pixels as decoding it all.
+    func testDXT5RegionMatchesTheWholeFrame() throws {
+        var random = SystemRandomNumberGenerator()
+        let w = 23, h = 18
+        let blocks = (0 ..< BC3.payloadSize(width: w, height: h)).map { _ in UInt8.random(in: 0 ... 255, using: &random) }
+        let file = try VBNPayload(data: makeVBN(width: w, height: h, format: 3, payload: blocks))
+        let whole = try VBNImage(file)
+        for (x, y, rw, rh) in [(0, 0, 23, 18), (5, 3, 9, 7), (22, 17, 1, 1), (4, 2, 8, 4), (0, 17, 23, 1)] {
+            let region = try VBNImage(file, x: x, y: y, width: rw, height: rh)
+            let expected = (y ..< y + rh).flatMap { whole.rgba[($0 * w + x) * 4 ..< ($0 * w + x + rw) * 4] }
+            XCTAssertEqual(region.rgba, expected, "\(rw)×\(rh) at \(x), \(y)")
+        }
     }
 
     func testCropAppliesToEveryFormat() async throws {
@@ -238,9 +252,9 @@ final class ExportTests: XCTestCase {
         fill(.init(x: 40, y: 60, width: 50, height: 35), [9, 9, 9, 255])        // nearly black
         fill(.init(x: 95, y: 65, width: 20, height: 30), [255, 255, 255, 5])    // nearly transparent
         let stored = (0 ..< h).reversed().flatMap { y in up[y * w ..< (y + 1) * w].flatMap { $0 } }
-        let image = try VBNImage.decodeRGBA(data: makeVBN(width: w, height: h, format: 0, payload: stored))
-        XCTAssertEqual(RegionFinder.regions(in: image), [big, small])
-        XCTAssertEqual(RegionFinder.regions(in: image.cropped(x: 0, y: 55, width: 30, height: 20)), [])
+        let file = try VBNPayload(data: makeVBN(width: w, height: h, format: 0, payload: stored))
+        XCTAssertEqual(RegionFinder.regions(in: try VBNImage(file)), [big, small])
+        XCTAssertEqual(RegionFinder.regions(in: try VBNImage(file, x: 0, y: 55, width: 30, height: 20)), [])
     }
 
     func testCropEditing() {
@@ -340,12 +354,12 @@ final class ExportTests: XCTestCase {
         let dxt1 = try DXV.texture(opaque, crop: whole, alpha: false)
         // Endpoints swapped, indices renumbered, rows upside down.
         XCTAssertEqual(Array(dxt1[0 ..< 8]), [0x00, 0xF8, 0x00, 0x10, 0xFF ^ 0x55, 0xAA ^ 0x55, 0x00, 0b00_01_10_11 ^ 0x55])
-        XCTAssertTrue(try DXV.isOpaque(opaque, crop: whole))
+        XCTAssertTrue(DXV.isOpaque(opaque, crop: whole))
 
         // Half-transparent white: alpha copied, colour premultiplied to grey 128.
         let half = try VBNPayload(data: blockVBN([128, 128, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]))
-        XCTAssertFalse(try DXV.isOpaque(half, crop: whole))
-        XCTAssertThrowsError(try DXV.texture(half, crop: whole, alpha: false))
+        XCTAssertFalse(DXV.isOpaque(half, crop: whole))
+        XCTAssertNil(try DXV.packet(half, crop: whole, alpha: false))
         let dxt5 = try DXV.texture(half, crop: whole, alpha: true)
         XCTAssertEqual(dxt5[0], 128)
         let rgba = try BC3.decode(dxt5, width: 16, height: 16)

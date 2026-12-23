@@ -296,13 +296,26 @@ void testCrop() {
     for (int stored = 0; stored < 8; ++stored)
         for (int x = 0; x < 8; ++x) payload.insert(payload.end(), {uint8_t(x * 10), uint8_t((7 - stored) * 10), 0, 255});
     const Bytes file = fx::makeVBN(8, 8, 0, payload);
-    vbn::Image image;
+    vbn::Payload frame;
     std::string error;
-    CHECK(vbn::decode(file.data(), file.size(), image, error), "decode");
-    image = vbnx::cropImage(std::move(image), {3, 2, 4, 5});
+    CHECK(vbn::readPayload(file, frame, error), "read");
+    const vbn::Image image = vbnx::decode(frame, {3, 2, 4, 5});
     CHECK(image.width == 4 && image.height == 5 && image.bgra.size() == 80, "crop size");
     CHECK((Bytes(image.bgra.begin(), image.bgra.begin() + 4) == Bytes{0, 20, 30, 255}), "first pixel");
     CHECK((Bytes(image.bgra.end() - 4, image.bgra.end()) == Bytes{0, 60, 60, 255}), "last pixel");
+
+    // Decoding a region of a DXT5 frame gives the same pixels as decoding it all.
+    std::mt19937 rng(3);
+    vbn::Payload dxt;
+    dxt.header.width = 23; dxt.header.height = 18; dxt.header.dxt5 = true;
+    for (size_t i = 0; i < dxt.header.pixelDataSize(); ++i) dxt.bytes.push_back(uint8_t(rng()));
+    const vbn::Image all = vbn::decode(dxt);
+    for (const vbnx::Crop& c : {vbnx::Crop{0, 0, 23, 18}, {5, 3, 9, 7}, {22, 17, 1, 1}, {4, 2, 8, 4}, {0, 17, 23, 1}}) {
+        Bytes expected;
+        for (int y = c.y; y < c.y + c.height; ++y)
+            expected.insert(expected.end(), all.bgra.begin() + (y * 23 + c.x) * 4, all.bgra.begin() + (y * 23 + c.x + c.width) * 4);
+        CHECK(vbnx::decode(dxt, c).bgra == expected, "DXT5 region");
+    }
 
     // The encoder gets the cropped size; a crop that doesn't fit fails before anything is written.
     TempDir dir;
@@ -340,7 +353,8 @@ void testFindRegions() {
     fill({40, 60, 50, 35}, {9, 9, 9, 255});       // nearly black
     fill({95, 65, 20, 30}, {255, 255, 255, 5});   // nearly transparent
     CHECK((vbnx::findRegions(image) == std::vector<vbnx::Crop>{big, small}), "two pictures");
-    CHECK(vbnx::findRegions(vbnx::cropImage(image, {0, 55, 30, 20})).empty(), "nothing to find");
+    fill(big, {0, 0, 0, 255}); fill(small, {0, 0, 0, 255});
+    CHECK(vbnx::findRegions(image).empty(), "nothing to find");
 }
 
 void testCropEditing() {
@@ -399,7 +413,7 @@ void testCropView() {
     for (int w : {1, 3, 40, 300})
         for (int h : {1, 5, 200}) {
             const CropView tiny(4, 2, w, h);
-            tiny.draw(pixels, resample(image, tiny.width, tiny.height, true), {1, 0, 2, 1}, Crop{0, 0, 4, 2}, 1.5, 0xF0F0F0, 0x0078D4);
+            tiny.draw(pixels, tiny.compose(resample(image, 4, 2, true), 1.5), {1, 0, 2, 1}, Crop{0, 0, 4, 2}, 1.5, 0xF0F0F0, 0x0078D4);
             CHECK(pixels.size() == size_t(w) * h, "drawn");
         }
 }
@@ -468,7 +482,7 @@ vbn::Payload blockFrame(const Bytes& block) {
     vbn::Payload p;
     p.header.width = p.header.height = 16;
     p.header.dxt5 = true;
-    for (int i = 0; i < 16; ++i) p.pixels.insert(p.pixels.end(), block.begin(), block.end());
+    for (int i = 0; i < 16; ++i) p.bytes.insert(p.bytes.end(), block.begin(), block.end());
     return p;
 }
 
@@ -486,7 +500,7 @@ void testDXVBlocks() {
     CHECK(!vbnx::dxv::isOpaque(half, whole), "not opaque");
     vbn::Payload tex;
     tex.header = half.header;
-    tex.pixels = vbnx::dxv::texture(half, whole, true);
+    tex.bytes = vbnx::dxv::texture(half, whole, true);
     const vbn::Image image = vbn::decode(tex);
     CHECK(image.bgra[3] == 128 && std::abs(image.bgra[0] - 128) <= 2 && std::abs(image.bgra[1] - 128) <= 2 && std::abs(image.bgra[2] - 128) <= 2,
           "premultiplied");
@@ -536,7 +550,7 @@ int drawView(char** argv) {
     const auto regions = vbnx::findRegions(image);
     const vbnx::CropView view(int(image.width), int(image.height), std::stoi(argv[3]), std::stoi(argv[4]));
     std::vector<uint32_t> pixels;
-    view.draw(pixels, vbnx::resample(image, view.width, view.height, true), regions.back(), regions.front(), 1, 0xF0F0F0, 0x0078D4);
+    view.draw(pixels, view.compose(vbnx::resample(image, view.width, view.height, true), 1), regions.back(), regions.front(), 1, 0xF0F0F0, 0x0078D4);
     std::ofstream out(argv[5], std::ios::binary);
     out << "P6 " << view.viewWidth << ' ' << view.viewHeight << " 255\n";
     for (uint32_t p : pixels) out << char(p >> 16) << char(p >> 8) << char(p);

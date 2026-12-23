@@ -19,14 +19,19 @@ struct Rgb { int r, g, b; };
 
 Rgb c565(int c) { return {((c >> 11) & 31) * 255 / 31, ((c >> 5) & 63) * 255 / 63, (c & 31) * 255 / 31}; }
 
-/// BC3 blocks -> BGRA, flipping rows from stored (bottom-up) to upright on the way.
-void decodeBC3(const uint8_t* data, uint32_t w, uint32_t h, uint8_t* out) {
-    const uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
+/// A region of a frame, in upright pixels.
+struct Region { uint32_t x, y, width, height; };
+
+/// The BC3 blocks of a `w` x `h` frame that cover the region -> BGRA, flipping rows from stored (bottom-up) to
+/// upright on the way.
+void decodeBC3(const uint8_t* data, uint32_t w, uint32_t h, const Region& r, uint8_t* out) {
+    const uint32_t blocksPerRow = (w + 3) / 4;
+    const uint32_t x1 = r.x + r.width, y0 = h - r.y - r.height, y1 = h - r.y;  // stored rows
     int al[8];
     Rgb cl[4];
-    const uint8_t* p = data;
-    for (uint32_t by = 0; by < bh; ++by) {
-        for (uint32_t bx = 0; bx < bw; ++bx, p += 16) {
+    for (uint32_t by = y0 / 4; by < (y1 + 3) / 4; ++by) {
+        for (uint32_t bx = r.x / 4; bx < (x1 + 3) / 4; ++bx) {
+            const uint8_t* p = data + (size_t(by) * blocksPerRow + bx) * 16;
             const int a0 = p[0], a1 = p[1];
             uint64_t abits = 0;
             for (int i = 0; i < 6; ++i) abits |= uint64_t(p[2 + i]) << (8 * i);
@@ -44,8 +49,8 @@ void decodeBC3(const uint8_t* data, uint32_t w, uint32_t h, uint8_t* out) {
             cl[3] = {(r0.r + 2 * r1.r) / 3, (r0.g + 2 * r1.g) / 3, (r0.b + 2 * r1.b) / 3};
             for (int j = 0; j < 16; ++j) {
                 const uint32_t x = bx * 4 + (j & 3), y = by * 4 + (j >> 2);
-                if (x >= w || y >= h) continue;
-                uint8_t* o = out + (size_t(h - 1 - y) * w + x) * 4;
+                if (x < r.x || x >= x1 || y < y0 || y >= y1) continue;
+                uint8_t* o = out + (size_t(y1 - 1 - y) * r.width + (x - r.x)) * 4;
                 const Rgb& c = cl[(bits >> (2 * j)) & 3];
                 o[0] = uint8_t(c.b); o[1] = uint8_t(c.g); o[2] = uint8_t(c.r);
                 o[3] = uint8_t(al[(abits >> (3 * j)) & 7]);
@@ -160,17 +165,16 @@ const uint8_t* findPixels(const uint8_t* data, size_t size, Header& h, std::vect
     return pixels;
 }
 
-void decodePixels(const Header& h, const uint8_t* pixels, Image& image) {
+void decodePixels(const Header& h, const uint8_t* pixels, const Region& r, Image& image) {
     // Rows are stored bottom-up (OpenGL): both paths write them straight into upright order.
-    const uint32_t w = h.width, hh = h.height;
-    const size_t row = size_t(w) * 4;
-    image.width = w; image.height = hh;
-    image.bgra.resize(row * hh);
+    const size_t row = size_t(r.width) * 4;
+    image.width = r.width; image.height = r.height;
+    image.bgra.resize(row * r.height);
     if (h.dxt5) {
-        decodeBC3(pixels, w, hh, image.bgra.data());
+        decodeBC3(pixels, h.width, h.height, r, image.bgra.data());
     } else {  // stored R, G, B, A -> B, G, R, A
-        for (uint32_t y = 0; y < hh; ++y) {
-            const uint8_t* src = pixels + size_t(hh - 1 - y) * row;
+        for (uint32_t y = 0; y < r.height; ++y) {
+            const uint8_t* src = pixels + (size_t(h.height - 1 - r.y - y) * h.width + r.x) * 4;
             uint8_t* dst = image.bgra.data() + size_t(y) * row;
             for (size_t i = 0; i < row; i += 4) {
                 dst[i] = src[i + 2]; dst[i + 1] = src[i + 1]; dst[i + 2] = src[i]; dst[i + 3] = src[i + 3];
@@ -199,25 +203,26 @@ bool decode(const uint8_t* data, size_t size, Image& image, std::string& error) 
         std::vector<uint8_t> unpacked;
         const uint8_t* pixels = findPixels(data, size, h, unpacked, error);
         if (!pixels) return false;
-        decodePixels(h, pixels, image);
+        decodePixels(h, pixels, {0, 0, h.width, h.height}, image);
         return true;
     });
 }
 
-bool readPayload(const uint8_t* data, size_t size, Payload& payload, std::string& error) {
+bool readPayload(std::vector<uint8_t> file, Payload& payload, std::string& error) {
     return guarded(error, [&] {
         std::vector<uint8_t> unpacked;
-        const uint8_t* pixels = findPixels(data, size, payload.header, unpacked, error);
-        if (!pixels) return false;
-        if (payload.header.compressed) payload.pixels = std::move(unpacked);
-        else payload.pixels.assign(pixels, pixels + payload.header.pixelDataSize());
+        if (!findPixels(file.data(), file.size(), payload.header, unpacked, error)) return false;
+        payload.offset = payload.header.compressed ? 0 : kHeaderSize;
+        payload.bytes = payload.header.compressed ? std::move(unpacked) : std::move(file);
         return true;
     });
 }
 
-Image decode(const Payload& payload) {
+Image decode(const Payload& payload) { return decode(payload, 0, 0, payload.header.width, payload.header.height); }
+
+Image decode(const Payload& payload, uint32_t x, uint32_t y, uint32_t width, uint32_t height) {
     Image image;
-    decodePixels(payload.header, payload.pixels.data(), image);
+    decodePixels(payload.header, payload.pixels(), {x, y, width, height}, image);
     return image;
 }
 

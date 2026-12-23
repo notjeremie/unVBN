@@ -7,110 +7,136 @@ import VBNCore
 /// Resolume treats DXV alpha as premultiplied (checked in Arena 7.29); `.vbn` alpha is straight. Blocks that
 /// are partly transparent are therefore premultiplied and their colours re-encoded; their alpha is copied.
 enum DXV {
-    /// Thrown by an opaque export that meets a transparent pixel.
-    struct NeedsAlpha: Error {}
-
     /// Resolume only shows textures padded to multiples of 16 pixels; the track keeps the real size.
     static func padded(_ v: Int) -> Int { (v + 15) & ~15 }
 
-    /// One frame's packet: 12-byte header, then the packed texture.
-    static func packet(_ frame: VBNPayload, crop: CropRect, alpha: Bool) throws -> [UInt8] {
+    /// One frame's packet: 12-byte header, then the packed texture. Nil when `alpha` is false and the region
+    /// has a pixel that isn't opaque.
+    static func packet(_ frame: VBNPayload, crop: CropRect, alpha: Bool) throws -> [UInt8]? {
+        guard alpha || isOpaque(frame, crop: crop) else { return nil }
         let tex = try texture(frame, crop: crop, alpha: alpha)
-        var body = alpha ? packDXT5(tex) : packDXT1(tex)
-        let raw = body.count >= tex.count
-        if raw { body = tex }
-        var out: [UInt8] = Array(alpha ? "5TXD".utf8 : "1TXD".utf8)   // little-endian 'DXT5' / 'DXT1'
-        out += [4, 0, raw ? 1 : 0, 0]                                 // version 3.0, stored flag
+        let packed = alpha ? packDXT5(tex) : packDXT1(tex)
+        let raw = packed.count >= tex.count
+        let body = raw ? tex : packed
+        var out: [UInt8] = []
+        out.reserveCapacity(12 + body.count)
+        out += (alpha ? "5TXD" : "1TXD").utf8          // little-endian 'DXT5' / 'DXT1'
+        out += [4, 0, raw ? 1 : 0, 0]                  // version 3.0, stored flag
         for i in 0 ..< 4 { out.append(UInt8(truncatingIfNeeded: body.count >> (8 * i))) }
-        return out + body
+        out += body
+        return out
     }
 
     /// True when every pixel of the region is fully opaque.
-    static func isOpaque(_ frame: VBNPayload, crop: CropRect) throws -> Bool {
-        do { _ = try texture(frame, crop: crop, alpha: false); return true } catch is NeedsAlpha { return false }
+    static func isOpaque(_ frame: VBNPayload, crop: CropRect) -> Bool {
+        let width = frame.header.width
+        let columns = crop.x ..< crop.x + crop.width
+        let rows = frame.header.height - crop.y - crop.height ..< frame.header.height - crop.y   // stored bottom-up
+        return frame.pixels.withUnsafeBufferPointer { src in
+            switch frame.header.pixelFormat {
+            case .rgba8888:
+                return rows.allSatisfy { y in columns.allSatisfy { x in src[(y * width + x) * 4 + 3] == 255 } }
+            case .dxt5:
+                let blocksPerRow = (width + 3) / 4
+                return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16) { a in
+                    for by in rows.lowerBound / 4 ..< (rows.upperBound + 3) / 4 {
+                        for bx in columns.lowerBound / 4 ..< (columns.upperBound + 3) / 4 {
+                            let s = src.baseAddress! + (by * blocksPerRow + bx) * 16
+                            if isSolid(s) { continue }
+                            decodeAlpha(s, a.baseAddress!)
+                            for i in 0 ..< 16 where a[i] != 255 && columns.contains(bx * 4 + i % 4) && rows.contains(by * 4 + i / 4) {
+                                return false
+                            }
+                        }
+                    }
+                    return true
+                }
+            }
+        }
     }
 
     // MARK: Texture
 
     /// The region as rows of DXT1 (8-byte) or DXT5 (16-byte) blocks, top row first. The padding repeats the last
-    /// column and row, so scaling in Resolume never blends in a foreign colour at the edge.
+    /// column and row, so scaling in Resolume never blends in a foreign colour at the edge. Without `alpha` the
+    /// region must be opaque.
     static func texture(_ frame: VBNPayload, crop: CropRect, alpha: Bool) throws -> [UInt8] {
         let cols = (crop.width + 3) / 4, rows = (crop.height + 3) / 4
         let tw = padded(crop.width) / 4, th = padded(crop.height) / 4
         let size = alpha ? 16 : 8
         var tex = [UInt8](repeating: 0, count: tw * th * size)
-        if frame.header.pixelFormat == .dxt5, crop.isOnBlockGrid(frameHeight: frame.header.height) {
-            try copyBlocks(frame, crop: crop, alpha: alpha, cols: cols, rows: rows, stride: tw, into: &tex)
+        if crop.keepsBlocks(of: frame.header) {
+            copyBlocks(frame, crop: crop, alpha: alpha, cols: cols, rows: rows, stride: tw, into: &tex)
         } else {
-            let image = try VBNImage(frame).cropped(x: crop.x, y: crop.y, width: crop.width, height: crop.height)
-            try encodeBlocks(image, alpha: alpha, cols: cols, rows: rows, stride: tw, into: &tex)
+            let image = try VBNImage(frame, x: crop.x, y: crop.y, width: crop.width, height: crop.height)
+            encodeBlocks(image, alpha: alpha, cols: cols, rows: rows, stride: tw, into: &tex)
         }
         tex.withUnsafeMutableBytes { t in
             let base = t.baseAddress!
             for y in 0 ..< rows {
-                for x in cols ..< max(tw, cols) { memcpy(base + (y * tw + x) * size, base + (y * tw + cols - 1) * size, size) }
+                for x in cols ..< tw { memcpy(base + (y * tw + x) * size, base + (y * tw + cols - 1) * size, size) }
             }
-            for y in rows ..< max(th, rows) { memcpy(base + y * tw * size, base + (rows - 1) * tw * size, tw * size) }
+            for y in rows ..< th { memcpy(base + y * tw * size, base + (rows - 1) * tw * size, tw * size) }
         }
         return tex
     }
 
     private static func copyBlocks(_ frame: VBNPayload, crop: CropRect, alpha: Bool, cols: Int, rows: Int, stride: Int,
-                                   into tex: inout [UInt8]) throws {
+                                   into tex: inout [UInt8]) {
         let blocksPerRow = (frame.header.width + 3) / 4
         let topRow = (frame.header.height - crop.y) / 4 - 1   // stored bottom-up
         var a = [UInt8](repeating: 0, count: 16), px = [UInt8](repeating: 0, count: 64)
-        try frame.pixels.withUnsafeBufferPointer { src in
-            try tex.withUnsafeMutableBufferPointer { dst in
-                try a.withUnsafeMutableBufferPointer { a in
-                    try px.withUnsafeMutableBufferPointer { px in
-                        for y in 0 ..< rows {
-                            for x in 0 ..< cols {
-                                let s = src.baseAddress! + ((topRow - y) * blocksPerRow + crop.x / 4 + x) * 16
-                                let d = dst.baseAddress! + (y * stride + x) * (alpha ? 16 : 8)
-                                let solid = isSolid(s)
-                                if !solid { decodeAlpha(s, a.baseAddress!) }
-                                if !alpha {
-                                    // Pixels outside the region (right and bottom of the last blocks) don't count.
-                                    if !solid {
-                                        let w = min(4, crop.width - x * 4), h = min(4, crop.height - y * 4)
-                                        for r in 0 ..< h { for c in 0 ..< w where a[(3 - r) * 4 + c] != 255 { throw NeedsAlpha() } }
-                                    }
-                                    copyColour(s + 8, d)
-                                    continue
-                                }
-                                if solid || a.allSatisfy({ $0 == 255 }) {
-                                    d[0] = 255; d[1] = 255
-                                    copyColour(s + 8, d + 8)
-                                } else if a.contains(where: { $0 != 0 }) {
-                                    flipAlpha(s, d)
-                                    decodeColour(s + 8, px.baseAddress!)
-                                    for i in 0 ..< 16 { for c in 0 ..< 3 { px[i * 4 + c] = premultiply(px[i * 4 + c], a[i]) } }
-                                    for c in 0 ..< 4 {   // flip rows
-                                        for i in 0 ..< 4 { px.swapAt(c * 4 + i, 48 + c * 4 + i); px.swapAt(16 + c * 4 + i, 32 + c * 4 + i) }
-                                    }
-                                    BlockEncoder.colour(px.baseAddress!, d + 8)
-                                }   // fully transparent: all zeros
-                            }
-                        }
+        frame.pixels.withUnsafeBufferPointer { src in
+            tex.withUnsafeMutableBufferPointer { dst in
+                for y in 0 ..< rows {
+                    for x in 0 ..< cols {
+                        let s = src.baseAddress! + ((topRow - y) * blocksPerRow + crop.x / 4 + x) * 16
+                        let d = dst.baseAddress! + (y * stride + x) * (alpha ? 16 : 8)
+                        if alpha { premultiplyBlock(s, d, alpha: &a, pixels: &px) } else { copyColour(s + 8, d) }
                     }
                 }
             }
         }
     }
 
+    /// DXT5 to DXT5, straight to premultiplied alpha, rows reversed. `d` is zeroed; `a` and `px` are scratch.
+    @inline(__always)
+    private static func premultiplyBlock(_ s: UnsafePointer<UInt8>, _ d: UnsafeMutablePointer<UInt8>,
+                                         alpha a: UnsafeMutablePointer<UInt8>, pixels px: UnsafeMutablePointer<UInt8>) {
+        let solid = isSolid(s)
+        if !solid { decodeAlpha(s, a) }
+        if solid || (0 ..< 16).allSatisfy({ a[$0] == 255 }) {
+            d[0] = 255; d[1] = 255
+            copyColour(s + 8, d + 8)
+        } else if (0 ..< 16).contains(where: { a[$0] != 0 }) {
+            flipAlpha(s, d)
+            let (c0, c1) = endpoints(s + 8), palette = BlockEncoder.palette(c0, c1)
+            for i in 0 ..< 16 {
+                let c: SIMD3<Int32>
+                switch s[12 + i / 4] >> UInt8(2 * (i % 4)) & 3 {
+                case 0: c = palette.0
+                case 1: c = palette.1
+                case 2: c = palette.2
+                default: c = palette.3
+                }
+                let o = px + ((3 - i / 4) * 4 + i % 4) * 4
+                for k in 0 ..< 3 { o[k] = premultiply(UInt8(c[k]), a[i]) }
+            }
+            BlockEncoder.colour(px, d + 8)
+        }   // fully transparent: all zeros
+    }
+
     private static func encodeBlocks(_ image: VBNImage, alpha: Bool, cols: Int, rows: Int, stride: Int,
-                                     into tex: inout [UInt8]) throws {
+                                     into tex: inout [UInt8]) {
         var px = [UInt8](repeating: 0, count: 64)
-        try image.rgba.withUnsafeBufferPointer { src in
-            try tex.withUnsafeMutableBufferPointer { dst in
-                try px.withUnsafeMutableBufferPointer { px in
+        image.rgba.withUnsafeBufferPointer { src in
+            tex.withUnsafeMutableBufferPointer { dst in
+                px.withUnsafeMutableBufferPointer { px in
                     for y in 0 ..< rows {
                         for x in 0 ..< cols {
                             for i in 0 ..< 16 {
                                 let sx = min(x * 4 + i % 4, image.width - 1), sy = min(y * 4 + i / 4, image.height - 1)
                                 let s = (sy * image.width + sx) * 4, a = src[s + 3]
-                                if !alpha, a != 255 { throw NeedsAlpha() }
                                 for c in 0 ..< 3 { px[i * 4 + c] = premultiply(src[s + c], a) }
                                 px[i * 4 + 3] = a
                             }
@@ -165,21 +191,15 @@ enum DXV {
         for i in 0 ..< 6 { d[2 + i] = UInt8(truncatingIfNeeded: flipped >> UInt64(8 * i)) }
     }
 
-    /// Copies a colour block with its rows reversed. BC3 colours always have four levels; DXT1 reads the block
-    /// so only when endpoint 0 > endpoint 1, hence the swap (same colours, indices renumbered).
-    @inline(__always) private static func copyColour(_ s: UnsafePointer<UInt8>, _ d: UnsafeMutablePointer<UInt8>) {
-        let c0 = UInt16(s[0]) | UInt16(s[1]) << 8, c1 = UInt16(s[2]) | UInt16(s[3]) << 8
-        let swap = c0 < c1
-        (d[0], d[1], d[2], d[3]) = swap ? (s[2], s[3], s[0], s[1]) : (s[0], s[1], s[2], s[3])
-        for r in 0 ..< 4 { d[4 + r] = c0 == c1 ? 0 : swap ? s[7 - r] ^ 0x55 : s[7 - r] }
+    @inline(__always) private static func endpoints(_ s: UnsafePointer<UInt8>) -> (UInt16, UInt16) {
+        (UInt16(s[0]) | UInt16(s[1]) << 8, UInt16(s[2]) | UInt16(s[3]) << 8)
     }
 
-    private static func decodeColour(_ s: UnsafePointer<UInt8>, _ out: UnsafeMutablePointer<UInt8>) {
-        let p = BlockEncoder.palette(UInt16(s[0]) | UInt16(s[1]) << 8, UInt16(s[2]) | UInt16(s[3]) << 8)
-        for i in 0 ..< 16 {
-            let c = p[Int(s[4 + i / 4] >> UInt8(2 * (i % 4)) & 3)]
-            out[i * 4] = UInt8(c.x); out[i * 4 + 1] = UInt8(c.y); out[i * 4 + 2] = UInt8(c.z)
-        }
+    /// Copies a colour block with its rows reversed. BC3 colours always have four levels; `write` keeps DXT1
+    /// reading them so.
+    @inline(__always) private static func copyColour(_ s: UnsafePointer<UInt8>, _ d: UnsafeMutablePointer<UInt8>) {
+        let (c0, c1) = endpoints(s)
+        BlockEncoder.write(c0, c1, UInt32(s[7]) | UInt32(s[6]) << 8 | UInt32(s[5]) << 16 | UInt32(s[4]) << 24, d)
     }
 }
 

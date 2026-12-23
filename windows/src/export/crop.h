@@ -26,6 +26,8 @@ struct Crop {
     /// True when the region starts on the 4-pixel block grid of a DXT5 frame, whose blocks are stored from the
     /// bottom row up: DXV export can then keep the original blocks.
     bool isOnBlockGrid(int frameHeight) const { return x % 4 == 0 && (frameHeight - y) % 4 == 0; }
+    /// True when a DXV export of this region copies the frame's blocks instead of re-encoding them.
+    bool keepsBlocks(const vbn::Header& frame) const { return frame.dxt5 && isOnBlockGrid(int(frame.height)); }
 };
 
 // Editing. The results always fit a `w` x `h` frame.
@@ -50,8 +52,10 @@ std::optional<Crop> parseCrop(const std::string& s);
 /// "1920×1080 at 0, 0"
 std::string cropLabel(const Crop& c);
 
-/// The region of the image. It must lie inside.
-vbn::Image cropImage(vbn::Image image, const Crop& crop);
+/// Decodes only the region. It must lie inside the frame.
+inline vbn::Image decode(const vbn::Payload& frame, const Crop& c) {
+    return vbn::decode(frame, uint32_t(c.x), uint32_t(c.y), uint32_t(c.width), uint32_t(c.height));
+}
 
 /// Exact bounds of each picture surrounded by black or transparent pixels, largest first. One lying within
 /// another's bounds is part of it.

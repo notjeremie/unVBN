@@ -9,13 +9,23 @@ import VBNExport
 /// turn with the same settings.
 @MainActor
 final class ExportModel: ObservableObject {
-    @Published var sequences: [FrameSequence] = []
+    struct Item {
+        let sequence: FrameSequence
+        /// The first frame's, for the frame size; nil when it can't be read.
+        let header: VBNHeader?
+        /// Missing frame numbers, counted once at load (the view redraws on every progress tick).
+        let missing: Int
+
+        init(_ sequence: FrameSequence) {
+            self.sequence = sequence
+            header = sequence.header()
+            missing = sequence.missingNumbers.count
+        }
+    }
+
+    @Published private(set) var items: [Item] = []
     @Published var selected = 0 { didSet { dropCropIfItNoLongerFits() } }
     @Published private(set) var isBatch = false
-    /// Missing frame numbers per sequence, counted once at load (the view redraws on every progress tick).
-    @Published private(set) var missingCounts: [Int] = []
-    /// First frame's header per sequence, for the frame size; nil when it can't be read.
-    @Published private(set) var headers: [VBNHeader?] = []
     /// Region to export; nil for the whole frame.
     @Published var crop: CropRect?
     /// While a batch runs: the sequence being exported, 1-based.
@@ -33,20 +43,22 @@ final class ExportModel: ObservableObject {
     let ffmpeg = FFmpeg.locate()
     private var job: Task<Void, Never>?
 
-    var sequence: FrameSequence? { sequences.indices.contains(selected) ? sequences[selected] : nil }
-    /// Header of the sequence the crop editor previews: the selected one, or a batch's first.
-    var header: VBNHeader? { headers.indices.contains(selected) ? headers[selected] : nil }
+    var sequences: [FrameSequence] { items.map(\.sequence) }
+    /// The selected sequence, or a batch's first: the one the crop editor previews.
+    private var current: Item? { items.indices.contains(selected) ? items[selected] : nil }
+    var sequence: FrameSequence? { current?.sequence }
+    var header: VBNHeader? { current?.header }
     /// Sequences of the batch the crop does not fit; they will fail, the others export.
     var cropMisfits: Int {
         guard isBatch, let crop else { return 0 }
-        return headers.filter { h in h.map { !crop.fits(width: $0.width, height: $0.height) } ?? false }.count
+        return items.compactMap(\.header).filter { !crop.fits(width: $0.width, height: $0.height) }.count
     }
     var isRunning: Bool { progress != nil }
 
     /// Frames and missing frame numbers of what Export exports: every sequence in a batch, else the selected one.
     var frameCounts: (frames: Int, missing: Int) {
-        let shown = isBatch ? Array(sequences.indices) : sequences.indices.contains(selected) ? [selected] : []
-        return shown.reduce((0, 0)) { ($0.0 + sequences[$1].frames.count, $0.1 + missingCounts[$1]) }
+        let shown = isBatch ? items : current.map { [$0] } ?? []
+        return shown.reduce((0, 0)) { ($0.0 + $1.sequence.frames.count, $0.1 + $1.missing) }
     }
 
     /// Loads what was dropped or opened, scanning the folders off the main thread (they may be on a network
@@ -60,9 +72,7 @@ final class ExportModel: ObservableObject {
             status = nil; lastOutputs = []
             errorMessage = scan.problems.isEmpty ? nil : scan.problems.joined(separator: "\n")
             guard !scan.found.isEmpty else { return }
-            sequences = scan.found
-            headers = scan.headers
-            missingCounts = scan.found.map(\.missingNumbers.count)
+            items = scan.found
             selected = 0
             isBatch = urls.count > 1
         }
@@ -70,7 +80,7 @@ final class ExportModel: ObservableObject {
 
     func editCrop() {
         guard let sequence, let header else { return }
-        CropWindow.show(sequence: sequence, width: header.width, height: header.height, crop: crop, format: format,
+        CropWindow.show(sequence: sequence, header: header, crop: crop, format: format,
                         isBatch: isBatch) { [weak self] in self?.crop = $0 }
     }
 
@@ -80,12 +90,12 @@ final class ExportModel: ObservableObject {
         if let c = crop, let h = header, !c.fits(width: h.width, height: h.height) { crop = nil }
     }
 
-    private nonisolated static func scan(_ urls: [URL]) -> (found: [FrameSequence], headers: [VBNHeader?], problems: [String]) {
-        var found: [FrameSequence] = [], problems: [String] = []
+    private nonisolated static func scan(_ urls: [URL]) -> (found: [Item], problems: [String]) {
+        var found: [Item] = [], problems: [String] = []
         for url in urls {
-            do { found += try FrameSequence.find(at: url) } catch { problems.append(error.localizedDescription) }
+            do { found += try FrameSequence.find(at: url).map(Item.init) } catch { problems.append(error.localizedDescription) }
         }
-        return (found, found.map { $0.header() }, problems)
+        return (found, problems)
     }
 
     func chooseAndExport() {

@@ -60,6 +60,7 @@ std::optional<ParsedName> parseFrameName(const std::string& fileName);
 bool naturalLess(const std::string& a, const std::string& b);
 
 enum class Format { png, mp4, webm, dxv };
+inline constexpr Format kFormats[] = {Format::png, Format::mp4, Format::webm, Format::dxv};
 
 /// "png", "mp4", "webm", "dxv".
 const char* formatId(Format f);

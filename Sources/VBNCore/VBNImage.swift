@@ -80,46 +80,33 @@ public struct VBNImage {
     public let width: Int
     public let height: Int
     public let rgba: [UInt8]
-    /// The source file's header (its size is the whole frame's, also after `cropped`).
+    /// The source file's header (its size is the whole frame's).
     public let header: VBNHeader
 
     public static func decodeRGBA(data: Data) throws -> VBNImage { try VBNImage(VBNPayload(data: data)) }
 
-    private init(width: Int, height: Int, rgba: [UInt8], header: VBNHeader) {
-        self.width = width; self.height = height; self.rgba = rgba; self.header = header
+    /// The whole frame.
+    public init(_ file: VBNPayload) throws {
+        try self.init(file, x: 0, y: 0, width: file.header.width, height: file.header.height)
     }
 
-    public init(_ file: VBNPayload) throws {
-        let header = file.header, payload = file.pixels
-        let w = header.width, h = header.height
-        let stored: [UInt8]
-        switch header.pixelFormat {
+    /// Decodes only a region, in upright pixels. It must lie inside the frame.
+    public init(_ file: VBNPayload, x: Int, y: Int, width w: Int, height h: Int) throws {
+        let frame = file.header
+        precondition(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= frame.width && y + h <= frame.height)
+        header = frame; width = w; height = h
+        // Rows are stored bottom-up (OpenGL).
+        let rows = frame.height - y - h ..< frame.height - y
+        switch frame.pixelFormat {
         case .dxt5:
-            stored = try BC3.decode(payload, width: w, height: h)
+            rgba = try BC3.decode(file.pixels, width: frame.width, height: frame.height, columns: x ..< x + w, rows: rows, flipped: true)
         case .rgba8888:
             // Uncompressed pixels are stored R, G, B, A (verified on real files: a red logo decodes red).
-            // The flip below reads only the first w*h*4 bytes, which the size check above guarantees.
-            stored = payload
+            var upright = [UInt8]()
+            upright.reserveCapacity(w * h * 4)
+            for row in rows.reversed() { upright += file.pixels[(row * frame.width + x) * 4 ..< (row * frame.width + x + w) * 4] }
+            rgba = upright
         }
-
-        // Rows are stored bottom-up (OpenGL): flip.
-        let row = w * 4
-        var upright = [UInt8](repeating: 0, count: w * h * 4)
-        for y in 0 ..< h {
-            let s = (h - 1 - y) * row
-            upright.replaceSubrange(y * row ..< (y + 1) * row, with: stored[s ..< s + row])
-        }
-        self.init(width: w, height: h, rgba: upright, header: header)
-    }
-
-    /// A region of the image, in upright pixels. It must lie inside the image.
-    public func cropped(x: Int, y: Int, width w: Int, height h: Int) -> VBNImage {
-        precondition(x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height)
-        if w == width, h == height { return self }
-        var out = [UInt8]()
-        out.reserveCapacity(w * h * 4)
-        for row in y ..< y + h { out += rgba[(row * width + x) * 4 ..< (row * width + x + w) * 4] }
-        return VBNImage(width: w, height: h, rgba: out, header: header)
     }
 
     /// Decodes a `.vbn` file into an upright CGImage with (non-premultiplied) alpha.
